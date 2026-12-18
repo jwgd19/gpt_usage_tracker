@@ -1,0 +1,29 @@
+# Local usage history, logs and backups
+*.sqlite*
+*.db*
+*.jsonl*
+*.csv
+*.bak
+*.dump
+*.log
+*.pid
+*.lock.tmp
+/exports/
+/profiles/
+/test-*/
+/coverage/
+# Local settings and credentials
+.env
+.env.*
+config.local.*
+settings.local.*
+auth.json
+credentials.json
+.codex/
+.ai-context/
+# Development
+node_modules/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

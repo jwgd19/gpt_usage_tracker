@@ -1,0 +1,105 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import {fileURLToPath} from 'node:url';
+import {open,sample,transaction,scan,exportData,day} from './store.mjs';
+import {Client} from './client.mjs';
+import {storage} from './profiles.mjs';
+const base=path.dirname(fileURLToPath(import.meta.url));
+const {folder,root}=storage(base,os.homedir(),process.env.CODEX_HOME);
+fs.mkdirSync(folder,{recursive:true});
+process.chdir(folder);
+const db=open('tracker.sqlite'), cmd=process.argv[2]??'status';
+const now=()=>Date.now(), minute=60000;
+const ctl=()=>db.prepare('select * from control where id=1').get();
+function live(c){
+ if(!c)return false;
+ try{process.kill(c.pid,0);return true}catch(e){return e.code!=='ESRCH'}
+}
+function event(kind){db.prepare('insert into health values(?,?)').run(now(),kind)}
+function ingest(){
+ const cut=now()-30*day;
+ const r=fs.existsSync(root)?scan(db,root,cut):{changed:0,errors:0,missingSessions:true};
+ if(r.errors)event('scan_errors_'+r.errors);
+ transaction(db,()=>{
+  for(const table of ['samples','usage','health'])db.prepare('delete from '+table+' where at<?').run(cut);
+  db.prepare('delete from cursors where mtime<?').run(cut);
+ });
+ return r;
+}
+function status(){
+ console.log('数据目录',folder);
+ if(db.prepare("SELECT kind FROM health WHERE kind IN ('cli_missing','read_ok') ORDER BY at DESC LIMIT 1").get()?.kind==='cli_missing')console.log('未找到 Codex，请设置 TRACKER_CLI 为官方 codex.exe 的绝对路径，再重启监测器。');
+ const c=ctl();
+ console.log('服务',live(c)?(c.stop?'停止中':now()-c.beat>90000?'心跳延迟':'运行中'):'已停止',c?'PID '+c.pid+'  心跳 '+new Date(c.beat).toLocaleString():'');
+ if(live(c))console.log('下次账户查询',c.next?new Date(c.next).toLocaleString():'等待登录或重启');
+ for(const m of [300,10080]){
+  const w=db.prepare('select * from samples where minutes=? order by at desc limit 1').get(m);
+  if(w)console.log(m===300?'5 小时':'周额度',100-w.used+'% 剩余','观测',new Date(w.at).toLocaleString(),'重置',w.reset?new Date(w.reset*1000).toLocaleString():'未知',w.source.split(':')[0]);
+ }
+ console.table(db.prepare('select model,count(*) as increments,sum(input) as input,sum(cached) as cached,sum(output) as output,round(sum(standard_usd),4) as standard_usd from costs group by model').all());
+ console.table(db.prepare("select datetime(at/1000,'unixepoch','localtime') as local_time,kind from health order by at desc limit 6").all());
+}
+async function run(){
+ const owned=transaction(db,()=>{
+  const old=ctl();if(live(old))return false;
+  if(old)event('previous_exit_unclean');
+  db.prepare('insert or replace into control values(1,?,?,0,?)').run(process.pid,now(),now());
+  return true;
+ });
+ if(!owned){console.log('Already running');return}
+ const client=new Client();
+ let stop=false,last=now(),next=0,nextScan=0,failures=0,lastPoll=0;
+ const quit=()=>{stop=true;client.close()};
+ process.on('SIGINT',quit);process.on('SIGTERM',quit);
+ event('start');
+ try{
+  while(!stop){
+   const c=ctl();if(c?.pid!==process.pid||c.stop)break;
+   const t=now();
+   if(t-last>90000||t<last){event('clock_gap');client.close();if(!failures)next=t;nextScan=t}
+   last=t;
+   if(t>=nextScan){
+    try{ingest()}catch{event('scan_failed')}
+    nextScan=t+minute;
+    if(!failures && lastPoll && db.prepare('select max(at) as t from usage').get().t>t-15*minute)
+     next=Math.min(next,lastPoll+5*minute);
+   }
+   if(t>=next){
+    try{
+     const result=await client.read();
+     if(stop)break;
+     transaction(db,()=>{sample(db,'rpc',result);event('read_ok')});
+     failures=0;lastPoll=now();
+     const recent=db.prepare('select max(at) as t from usage').get().t>lastPoll-15*minute;
+     next=lastPoll+(recent?5:30)*minute;
+     for(const [, ,reset] of result.windows){
+      if(reset*1000>lastPoll)next=Math.min(next,Math.max(lastPoll+minute,reset*1000+5000));
+     }
+    }catch(e){
+     client.close();if(stop)break;
+     const kind=['cli_missing','login','rate_limit','empty','no_bucket','disconnected','rpc_error'].includes(e.message)?e.message:'read_failed';
+     event(kind);failures++;
+     next=['cli_missing','login'].includes(kind)?Infinity:now()+Math.max((e.wait||0)*1000,kind==='rate_limit'?30*minute:0,Math.min(60,2**Math.min(failures,6))*minute);
+    }
+   }
+   db.prepare('update control set beat=?,next=? where pid=?').run(now(),Number.isFinite(next)?next:null,process.pid);
+   await new Promise(resolve=>setTimeout(resolve,2500));
+  }
+ }finally{
+  client.close();event('stop');db.prepare('delete from control where pid=?').run(process.pid);
+ }
+}
+try{
+ switch(cmd){
+  case 'run':await run();break;
+  case 'status':status();break;
+  case 'stop':db.exec('update control set stop=1');console.log('已请求停止，通常约 3 秒，查询中最多约 55 秒。');break;
+  case 'import':console.log(ingest());status();break;
+  case 'export':{
+   const dir='exports/'+new Date().toISOString().replace(/[:.]/g,'-');
+   transaction(db,()=>exportData(db,dir));console.log(path.resolve(dir));break;
+  }
+  default:throw Error('Use run | stop | status | import | export');
+ }
+}finally{db.close()}

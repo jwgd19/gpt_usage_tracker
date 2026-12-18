@@ -1,0 +1,18 @@
+{
+  "name": "gpt-usage-tracker",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local Windows monitor for Codex usage and account limits",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node tracker.mjs run",
+    "status": "node tracker.mjs status",
+    "stop": "node tracker.mjs stop",
+    "test": "node --test tests.mjs",
+    "export": "node tracker.mjs export"
+  }
+}

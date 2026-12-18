@@ -2,9 +2,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import {fileURLToPath} from 'node:url';
-import {open,sample,transaction,scan,exportData,day} from './store.mjs';
+import {open,sample,transaction,scan,exportData,day,HEARTBEAT_TIMEOUT_MS} from './store.mjs';
 import {Client} from './client.mjs';
 import {storage} from './profiles.mjs';
+import {createBridge,ensureToken,parseWebPort,TOKEN_FILE} from './bridge.mjs';
 const base=path.dirname(fileURLToPath(import.meta.url));
 const {folder,root}=storage(base,os.homedir(),process.env.CODEX_HOME);
 fs.mkdirSync(folder,{recursive:true});
@@ -22,7 +23,7 @@ function ingest(){
  const r=fs.existsSync(root)?scan(db,root,cut):{changed:0,errors:0,missingSessions:true};
  if(r.errors)event('scan_errors_'+r.errors);
  transaction(db,()=>{
-  for(const table of ['samples','usage','health'])db.prepare('delete from '+table+' where at<?').run(cut);
+  for(const table of ['samples','usage','health','web_events'])db.prepare('delete from '+table+' where at<?').run(cut);
   db.prepare('delete from cursors where mtime<?').run(cut);
  });
  return r;
@@ -37,10 +38,13 @@ function status(){
   const w=db.prepare('select * from samples where minutes=? order by at desc limit 1').get(m);
   if(w)console.log(m===300?'5 小时':'周额度',100-w.used+'% 剩余','观测',new Date(w.at).toLocaleString(),'重置',w.reset?new Date(w.reset*1000).toLocaleString():'未知',w.source.split(':')[0]);
  }
+ const hb=db.prepare("select at,active_tabs,generating from web_events where kind='heartbeat' order by at desc limit 1").get();
+ console.log('网页心跳',hb?(now()-hb.at<=HEARTBEAT_TIMEOUT_MS?'在线':'离线/未知')+'  最近 '+new Date(hb.at).toLocaleString()+(hb.active_tabs!=null?'  标签 '+hb.active_tabs:''):'暂无记录（未知）');
  console.table(db.prepare('select model,count(*) as increments,sum(input) as input,sum(cached) as cached,sum(output) as output,round(sum(standard_usd),4) as standard_usd from costs group by model').all());
  console.table(db.prepare("select datetime(at/1000,'unixepoch','localtime') as local_time,kind from health order by at desc limit 6").all());
 }
 async function run(){
+ const webPort=parseWebPort();
  const owned=transaction(db,()=>{
   const old=ctl();if(live(old))return false;
   if(old)event('previous_exit_unclean');
@@ -49,11 +53,22 @@ async function run(){
  });
  if(!owned){console.log('Already running');return}
  const client=new Client();
+ let bridge=null;
  let stop=false,last=now(),next=0,nextScan=0,failures=0,lastPoll=0;
  const quit=()=>{stop=true;client.close()};
  process.on('SIGINT',quit);process.on('SIGTERM',quit);
  event('start');
  try{
+  if(webPort!==null){
+   bridge=createBridge({db,token:ensureToken(TOKEN_FILE),port:webPort});
+   try{
+    await bridge.start();
+    event('web_bridge_started');
+   }catch(e){
+    bridge=null;
+    event(e.code==='EADDRINUSE'?'web_bridge_port_in_use':'web_bridge_failed');
+   }
+  }
   while(!stop){
    const c=ctl();if(c?.pid!==process.pid||c.stop)break;
    const t=now();
@@ -87,6 +102,7 @@ async function run(){
    await new Promise(resolve=>setTimeout(resolve,2500));
   }
  }finally{
+  if(bridge)await bridge.close();
   client.close();event('stop');db.prepare('delete from control where pid=?').run(process.pid);
  }
 }
@@ -100,6 +116,16 @@ try{
    const dir='exports/'+new Date().toISOString().replace(/[:.]/g,'-');
    transaction(db,()=>exportData(db,dir));console.log(path.resolve(dir));break;
   }
-  default:throw Error('Use run | stop | status | import | export');
+  case 'web-token':{
+   const rotate=process.argv[3]==='rotate';
+   const port=parseWebPort();
+   const token=ensureToken(TOKEN_FILE,{rotate});
+   console.log('数据目录',folder);
+   console.log('本机地址',port===null?'已禁用（TRACKER_WEB_PORT=off）':'http://127.0.0.1:'+port);
+   console.log('认证密钥',token);
+   console.log(rotate?'已重新生成密钥，请重启监测器并同步更新浏览器插件。':'仅限本机浏览器插件填写，请勿分享此密钥。');
+   break;
+  }
+  default:throw Error('Use run | stop | status | import | export | web-token');
  }
 }finally{db.close()}

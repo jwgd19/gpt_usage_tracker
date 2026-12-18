@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>GPTtracker Web Marker</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #ffffff;
+      --fg: #1f2328;
+      --muted: #656d76;
+      --border: #d0d7de;
+      --card: #f6f8fa;
+      --accent: #0969da;
+      --ok: #1a7f37;
+      --warn: #9a6700;
+      --err: #cf222e;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0d1117;
+        --fg: #e6edf3;
+        --muted: #8b949e;
+        --border: #30363d;
+        --card: #161b22;
+        --accent: #2f81f7;
+        --ok: #3fb950;
+        --warn: #d29922;
+        --err: #f85149;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 14px;
+      width: 340px;
+      font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--fg);
+    }
+    .head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+    }
+    h1 { font-size: 14px; margin: 0; }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--card);
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+    .badge.connected .dot { background: var(--ok); }
+    .badge.unconfigured .dot { background: var(--warn); }
+    .badge.auth_error .dot { background: var(--err); }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      margin-bottom: 12px;
+      font-size: 12px;
+    }
+    .row { display: flex; justify-content: space-between; margin: 3px 0; }
+    .muted { color: var(--muted); }
+    .err { color: var(--err); margin-top: 6px; font-size: 12px; min-height: 16px; }
+    label { display: block; font-size: 12px; font-weight: 600; margin: 8px 0 4px; }
+    input {
+      width: 100%;
+      padding: 6px 8px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--bg);
+      color: var(--fg);
+      font: 12px/1.4 ui-monospace, Consolas, monospace;
+    }
+    .token-wrap { display: flex; gap: 6px; }
+    .token-wrap input { flex: 1; }
+    button {
+      padding: 6px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--fg);
+      cursor: pointer;
+      font-size: 12px;
+    }
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+      font-weight: 600;
+    }
+    .actions { display: flex; gap: 8px; margin-top: 10px; }
+    .actions button { flex: 1; }
+    .foot {
+      margin-top: 10px;
+      font-size: 11px;
+      color: var(--muted);
+      line-height: 1.4;
+    }
+  </style>
+</head>
+<body>
+  <div class="head">
+    <h1>GPTtracker 网页标记</h1>
+    <span id="badge" class="badge"><span class="dot"></span><span id="badgeText">检查中…</span></span>
+  </div>
+
+  <div class="card">
+    <div class="row"><span class="muted">最近心跳</span><span id="lastBeat">—</span></div>
+    <div class="row"><span class="muted">监测中 ChatGPT 标签</span><span id="activeTabs">0</span></div>
+    <div class="row"><span class="muted">待发送队列</span><span id="queueSize">0</span></div>
+    <div id="errMsg" class="err"></div>
+  </div>
+
+  <form id="cfgForm">
+    <label for="port">本机端口（127.0.0.1）</label>
+    <input id="port" type="number" min="1" max="65535" value="47821" required>
+
+    <label for="token">本机认证密钥（双击 WebToken.cmd 查看）</label>
+    <div class="token-wrap">
+      <input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴 64 位本机密钥">
+      <button id="toggleToken" type="button">显示</button>
+    </div>
+
+    <div class="actions">
+      <button class="primary" type="submit">保存并连接</button>
+      <button id="pingNow" type="button">立即报平安</button>
+    </div>
+  </form>
+
+  <div class="foot">
+    仅向本机 127.0.0.1 发送生成开始 / 结束 / 取消及每分钟心跳，绝不读取聊天内容、标题、网址或登录凭据。
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

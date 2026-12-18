@@ -5,21 +5,36 @@ import path from 'node:path';
 import {createHash} from 'node:crypto';
 
 export const day=86400000;
-export function open(file){
- const db=new DatabaseSync(file);
- db.exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;
- CREATE TABLE IF NOT EXISTS samples(at INTEGER,source TEXT,plan TEXT,minutes INTEGER,used REAL,reset INTEGER,PRIMARY KEY(at,source,minutes));
- CREATE TABLE IF NOT EXISTS usage(at INTEGER,session TEXT,position INTEGER,model TEXT,effort TEXT,speed TEXT,version TEXT,context_limit INTEGER,input INTEGER,cached INTEGER,output INTEGER,reasoning INTEGER,cache_write INTEGER,quality TEXT,PRIMARY KEY(session,position));
- CREATE INDEX IF NOT EXISTS usage_time ON usage(at);
- CREATE TABLE IF NOT EXISTS cursors(session TEXT PRIMARY KEY,offset INTEGER,state TEXT,mtime REAL);
- CREATE TABLE IF NOT EXISTS health(at INTEGER,kind TEXT);
- CREATE TABLE IF NOT EXISTS control(id INTEGER PRIMARY KEY,pid INTEGER,beat INTEGER,stop INTEGER,next INTEGER);
- CREATE VIEW IF NOT EXISTS costs AS SELECT *,input>272000 AS long_context,
+export const SCHEMA_VERSION=2;
+export const HEARTBEAT_TIMEOUT_MS=150000;
+const COSTS_VIEW_SQL=`CREATE VIEW costs AS SELECT *,input>272000 AS long_context,
  CASE WHEN model IN ('gpt-6.3-astra','gpt-6.2-astra','gpt-6.2-sol') AND cached IS NOT NULL AND coalesce(cache_write,0)=0 AND quality!='aggregate' THEN
  round(((8*(input-cached)+0.4*cached)*(CASE WHEN input>272000 THEN 2 ELSE 1 END)
  +output*(CASE WHEN input>272000 THEN 60 ELSE 40 END))*(CASE WHEN model='gpt-6.2-sol' THEN 0.25 ELSE 1 END)/1000000.0,8) END AS standard_usd,
  CASE WHEN model IN ('gpt-6.3-astra','gpt-6.2-astra','gpt-6.2-sol') THEN 'standard-2026-12-17' END AS price_version,
- round(100.0*cached/nullif(input,0),3) AS cache_pct,round(100.0*reasoning/nullif(output,0),3) AS reasoning_pct FROM usage;`);
+ round(100.0*cached/nullif(input,0),3) AS cache_pct,round(100.0*reasoning/nullif(output,0),3) AS reasoning_pct FROM usage`;
+
+export function open(file){
+ const db=new DatabaseSync(file);
+ db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;');
+ if(db.prepare('PRAGMA user_version').get().user_version<SCHEMA_VERSION){
+  transaction(db,()=>{
+   if(db.prepare('PRAGMA user_version').get().user_version>=SCHEMA_VERSION)return;
+   db.exec(`CREATE TABLE IF NOT EXISTS samples(at INTEGER,source TEXT,plan TEXT,minutes INTEGER,used REAL,reset INTEGER,PRIMARY KEY(at,source,minutes));
+   CREATE TABLE IF NOT EXISTS usage(at INTEGER,session TEXT,position INTEGER,model TEXT,effort TEXT,speed TEXT,version TEXT,context_limit INTEGER,input INTEGER,cached INTEGER,output INTEGER,reasoning INTEGER,cache_write INTEGER,quality TEXT,PRIMARY KEY(session,position));
+   CREATE INDEX IF NOT EXISTS usage_time ON usage(at);
+   CREATE TABLE IF NOT EXISTS cursors(session TEXT PRIMARY KEY,offset INTEGER,state TEXT,mtime REAL);
+   CREATE TABLE IF NOT EXISTS health(at INTEGER,kind TEXT);
+   CREATE INDEX IF NOT EXISTS health_time ON health(at);
+   CREATE TABLE IF NOT EXISTS control(id INTEGER PRIMARY KEY,pid INTEGER,beat INTEGER,stop INTEGER,next INTEGER);
+   CREATE TABLE IF NOT EXISTS web_events(event_id TEXT PRIMARY KEY,at INTEGER,client_at INTEGER,kind TEXT,tab_key TEXT,run_id TEXT,active_tabs INTEGER,generating INTEGER,ext_version TEXT);
+   CREATE INDEX IF NOT EXISTS web_events_time ON web_events(at);
+   CREATE INDEX IF NOT EXISTS web_events_run ON web_events(run_id,kind);
+   DROP VIEW IF EXISTS costs;
+   ${COSTS_VIEW_SQL};
+   PRAGMA user_version=${SCHEMA_VERSION};`);
+  });
+ }
  return db;
 }
 export function transaction(db,fn){
@@ -43,6 +58,94 @@ export function classify(prev,s){
  return 'same_window';
 }
 function safe(x){return typeof x==='string'&&/^[a-z0-9._:+-]{1,80}$/i.test(x)?x:null}
+const WEB_FIELDS=new Set(['event_id','kind','tab_key','run_id','client_at','active_tabs','generating','ext_version']);
+const WEB_KINDS=new Set(['gen_start','gen_end','gen_cancel','heartbeat']);
+const WEB_ID=/^[a-z0-9_-]{8,64}$/i;
+const WEB_KEY=/^[a-z0-9_-]{4,64}$/i;
+function badWeb(code){const e=new Error(code);e.code=code;return e}
+export function validateWebEvent(input){
+ if(!input||typeof input!=='object'||Array.isArray(input))throw badWeb('invalid_payload');
+ for(const k of Object.keys(input))if(!WEB_FIELDS.has(k))throw badWeb('unknown_field');
+ if(typeof input.event_id!=='string'||!WEB_ID.test(input.event_id))throw badWeb('invalid_event_id');
+ if(typeof input.kind!=='string'||!WEB_KINDS.has(input.kind))throw badWeb('invalid_kind');
+ let client_at=null;
+ if(input.client_at!=null){
+  if(!Number.isSafeInteger(input.client_at)||input.client_at<1577836800000||input.client_at>4102444800000)throw badWeb('invalid_client_at');
+  client_at=input.client_at;
+ }
+ let ext_version=null;
+ if(input.ext_version!=null){
+  ext_version=safe(input.ext_version);
+  if(!ext_version)throw badWeb('invalid_ext_version');
+ }
+ let tab_key=null,run_id=null,active_tabs=null,generating=null;
+ if(input.kind==='heartbeat'){
+  if(input.tab_key!=null){
+   if(typeof input.tab_key!=='string'||!WEB_KEY.test(input.tab_key))throw badWeb('invalid_tab_key');
+   tab_key=input.tab_key;
+  }
+  if(input.run_id!=null)throw badWeb('invalid_run_id');
+  if(input.active_tabs!=null){
+   if(!Number.isSafeInteger(input.active_tabs)||input.active_tabs<0||input.active_tabs>1000)throw badWeb('invalid_active_tabs');
+   active_tabs=input.active_tabs;
+  }
+  if(input.generating!=null){
+   if(typeof input.generating==='boolean')generating=input.generating?1:0;
+   else if(input.generating===0||input.generating===1)generating=input.generating;
+   else throw badWeb('invalid_generating');
+  }
+ }else{
+  if(typeof input.tab_key!=='string'||!WEB_KEY.test(input.tab_key))throw badWeb('invalid_tab_key');
+  if(typeof input.run_id!=='string'||!WEB_KEY.test(input.run_id))throw badWeb('invalid_run_id');
+  if(input.active_tabs!=null)throw badWeb('invalid_active_tabs');
+  if(input.generating!=null)throw badWeb('invalid_generating');
+  tab_key=input.tab_key;run_id=input.run_id;
+ }
+ return {event_id:input.event_id,kind:input.kind,client_at,tab_key,run_id,active_tabs,generating,ext_version};
+}
+export function recordWebEvent(db,input,nowMs=Date.now()){
+ const ev=validateWebEvent(input);
+ const at=Math.floor(nowMs);
+ if(!Number.isFinite(at))throw badWeb('invalid_time');
+ if(db.prepare('SELECT 1 FROM web_events WHERE event_id=?').get(ev.event_id))
+  return {accepted:false,duplicate:true,reason:'duplicate_event_id'};
+ if(ev.kind==='gen_start'&&db.prepare("SELECT 1 FROM web_events WHERE run_id=? AND kind='gen_start' LIMIT 1").get(ev.run_id))
+  return {accepted:false,duplicate:true,reason:'duplicate_run_start'};
+ if((ev.kind==='gen_end'||ev.kind==='gen_cancel')&&db.prepare("SELECT 1 FROM web_events WHERE run_id=? AND kind IN ('gen_end','gen_cancel') LIMIT 1").get(ev.run_id))
+  return {accepted:false,duplicate:true,reason:'duplicate_run_finish'};
+ db.prepare('INSERT INTO web_events VALUES(?,?,?,?,?,?,?,?,?)').run(ev.event_id,at,ev.client_at,ev.kind,ev.tab_key,ev.run_id,ev.active_tabs,ev.generating,ev.ext_version);
+ return {accepted:true,duplicate:false};
+}
+export function classifyWebInterval(startAt,endAt,events,healthEvents=[],timeoutMs=HEARTBEAT_TIMEOUT_MS){
+ if(!Number.isFinite(startAt)||!Number.isFinite(endAt)||endAt<=startAt)return null;
+ for(const h of healthEvents){
+  if((h.kind==='clock_gap'||h.kind==='stop'||h.kind==='previous_exit_unclean')&&h.at>startAt&&h.at<=endAt)return 'unknown';
+ }
+ const sorted=[...events].sort((a,b)=>a.at-b.at);
+ const beats=sorted.filter(e=>e.kind==='heartbeat').map(e=>e.at);
+ let startIdx=-1;
+ for(let i=0;i<beats.length&&beats[i]<=startAt;i++)startIdx=i;
+ if(startIdx===-1||startAt-beats[startIdx]>timeoutMs)return 'unknown';
+ let prevBeat=beats[startIdx];
+ for(let i=startIdx+1;i<beats.length&&beats[i]<=endAt;i++){
+  if(beats[i]-prevBeat>timeoutMs)return 'unknown';
+  prevBeat=beats[i];
+ }
+ if(endAt-prevBeat>timeoutMs)return 'unknown';
+ const runs=new Map();
+ for(const e of sorted){
+  if(e.at>startAt&&e.at<=endAt&&(e.kind!=='heartbeat'||e.generating===1))return 'web_active';
+  if(!e.run_id)continue;
+  const r=runs.get(e.run_id)??{start:null,finish:null};
+  if(e.kind==='gen_start')r.start=r.start===null?e.at:Math.min(r.start,e.at);
+  else if(e.kind==='gen_end'||e.kind==='gen_cancel')r.finish=r.finish===null?e.at:Math.max(r.finish,e.at);
+  runs.set(e.run_id,r);
+ }
+ for(const r of runs.values()){
+  if(r.start!==null&&r.start<=startAt&&r.finish!==null&&r.finish>startAt)return 'web_active';
+ }
+ return 'web_idle';
+}
 function processLine(db,row,s,id,pos,cut){
  const {payload:p,type}=row;
  if(!p)return;
@@ -123,14 +226,17 @@ export function exportData(db,dir){
   const data=[fields.join(','),...rows.map(r=>fields.map(k=>encode(r[k])).join(','))];
   fs.writeFileSync(path.join(dir,name+'.csv'),'\uFEFF'+data.join('\r\n')+'\r\n');
  }
- for(const table of ['costs','health']){
+ for(const table of ['costs','health','web_events']){
   const q=db.prepare("select datetime(at/1000.0,'unixepoch') as utc,* from "+table+" order by at");
   save(table,q.columns().map(c=>c.name),q.all());
  }
+ const webEvents=db.prepare('select * from web_events order by at,event_id').all();
+ const healthEvents=db.prepare("select at,kind from health where kind in ('clock_gap','stop','previous_exit_unclean') order by at").all();
  const last=new Map();
  const rows=db.prepare('select * from samples order by at,source,minutes').all().map(s=>{
   const key=s.minutes,prev=last.get(key),quality=classify(prev,s);last.set(key,s);
-  return {...s,utc:new Date(s.at).toISOString(),reset_utc:s.reset?new Date(s.reset*1000).toISOString():null,left:100-s.used,quality,delta_pp:quality==='same_window'?s.used-prev.used:null};
+  const web_status=prev&&prev.at<s.at?classifyWebInterval(prev.at,s.at,webEvents,healthEvents):null;
+  return {...s,utc:new Date(s.at).toISOString(),reset_utc:s.reset?new Date(s.reset*1000).toISOString():null,left:100-s.used,quality,delta_pp:quality==='same_window'?s.used-prev.used:null,web_status};
  });
- save('windows',['utc','source','plan','minutes','used','left','reset_utc','quality','delta_pp'],rows);
+ save('windows',['utc','source','plan','minutes','used','left','reset_utc','quality','delta_pp','web_status'],rows);
 }

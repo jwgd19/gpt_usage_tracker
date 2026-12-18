@@ -15,6 +15,7 @@
 # Local settings and credentials
 .env
 .env.*
+*.token
 config.local.*
 settings.local.*
 auth.json

@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "GPTtracker Web Marker",
-  "version": "0.1.0",
-  "description": "Minimal local-only activity marker for ChatGPT web generation lifecycle (never reads chat text).",
+  "version": "0.2.0",
+  "description": "Local ChatGPT generation markers and optional Usage window history. No chat text.",
   "permissions": [
     "storage",
     "alarms"
@@ -21,6 +21,25 @@
     "default_title": "GPTtracker Web Marker"
   },
   "content_scripts": [
+    {
+      "matches": ["https://chatgpt.com/*"],
+      "js": ["history-page.js"],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": false
+    },
+    {
+      "matches": ["https://chat.openai.com/*"],
+      "js": ["settings.js"],
+      "run_at": "document_start",
+      "all_frames": false
+    },
+    {
+      "matches": ["https://chatgpt.com/*"],
+      "js": ["settings.js","history-relay.js"],
+      "run_at": "document_start",
+      "all_frames": false
+    },
     {
       "matches": [
         "https://chatgpt.com/*",

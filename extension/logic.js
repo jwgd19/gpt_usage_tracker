@@ -20,16 +20,22 @@ export function normalizeConfig(raw={}){
 
 export function pruneTabs(tabsMap={},nowMs=Date.now(),ttlMs=TAB_TTL_MS){
  const tabs={};
- let activeTabs=0,generating=false;
+ let activeTabs=0,generating=false,lost=0;
  for(const [key,info] of Object.entries(tabsMap||{})){
   if(!info||typeof info.lastSeen!=='number')continue;
-  if(nowMs-info.lastSeen>ttlMs)continue;
-  const gen=Boolean(info.generating);
-  tabs[key]={lastSeen:info.lastSeen,generating:gen};
+  if(nowMs-info.lastSeen>ttlMs||nowMs<info.lastSeen){
+   // Keep a tombstone until a ping, explicit departure or browser restart.
+   tabs[key]={...info,generating:null};
+   lost++;
+   continue;
+  }
+  const gen=info.generating;
+  if(gen==null)lost++;
+  tabs[key]={...info,generating:gen};
   activeTabs++;
   if(gen)generating=true;
  }
- return {tabs,activeTabs,generating};
+ return {tabs,activeTabs,lost,generating:generating?true:lost?null:false};
 }
 
 export function configChanged(prev,next){
@@ -56,13 +62,13 @@ export function enqueueEvents(queue=[],incoming=[],maxQueue=MAX_QUEUE){
  return enqueueBounded(queue,incoming,maxQueue).queue;
 }
 
-export function buildHeartbeat({activeTabs=0,generating=false,extVersion='0.1.0',nowMs=Date.now(),id}){
+export function buildHeartbeat({activeTabs=0,generating=false,extVersion='0.2.0',nowMs=Date.now(),id}){
  return {
   event_id:id||crypto.randomUUID(),
   kind:'heartbeat',
   client_at:Math.floor(nowMs),
   active_tabs:Math.max(0,Math.floor(activeTabs)),
-  generating:Boolean(generating),
+  generating:generating==null?null:Boolean(generating),
   ext_version:extVersion
  };
 }

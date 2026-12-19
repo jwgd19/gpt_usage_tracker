@@ -1,3 +1,4 @@
+import {OFFICIAL_SQL,exportHistory} from './official.mjs';
 import {DatabaseSync} from 'node:sqlite';
 import {zstdDecompressSync} from 'node:zlib';
 import fs from 'node:fs';
@@ -5,7 +6,7 @@ import path from 'node:path';
 import {createHash} from 'node:crypto';
 
 export const day=86400000;
-export const SCHEMA_VERSION=2;
+export const SCHEMA_VERSION=3;
 export const HEARTBEAT_TIMEOUT_MS=150000;
 export const LIVE_HEARTBEAT_LAG_MS=15000;
 const MAX_CLOCK_AHEAD_MS=30000;
@@ -19,7 +20,7 @@ const COSTS_VIEW_SQL=`CREATE VIEW costs AS SELECT *,input>272000 AS long_context
 
 export function open(file){
  const db=new DatabaseSync(file);
- db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;');
+ db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;');
  if(db.prepare('PRAGMA user_version').get().user_version<SCHEMA_VERSION){
   transaction(db,()=>{
    if(db.prepare('PRAGMA user_version').get().user_version>=SCHEMA_VERSION)return;
@@ -33,6 +34,7 @@ export function open(file){
    CREATE TABLE IF NOT EXISTS web_events(event_id TEXT PRIMARY KEY,at INTEGER,client_at INTEGER,kind TEXT,tab_key TEXT,run_id TEXT,active_tabs INTEGER,generating INTEGER,ext_version TEXT);
    CREATE INDEX IF NOT EXISTS web_events_time ON web_events(at);
    CREATE INDEX IF NOT EXISTS web_events_run ON web_events(run_id,kind);
+   ${OFFICIAL_SQL}
    DROP VIEW IF EXISTS costs;
    ${COSTS_VIEW_SQL};
    PRAGMA user_version=${SCHEMA_VERSION};`);
@@ -136,6 +138,7 @@ export function createWebClassifier(events,healthEvents=[],timeoutMs=HEARTBEAT_T
  const activityTimes=[];
  const liveBeats=[];
  const runMap=new Map();
+ const finishes=[];
  for(const e of events){
   if(!Number.isFinite(e?.at))continue;
   const hasClient=Number.isFinite(e.client_at);
@@ -145,13 +148,15 @@ export function createWebClassifier(events,healthEvents=[],timeoutMs=HEARTBEAT_T
   const effAt=hasClient&&!clockSkew?e.client_at:e.at;
   if(clockSkew){
    discontinuities.push(e.at);
-   if(lag<-MAX_CLOCK_AHEAD_MS)discontinuities.push(e.client_at);
+   discontinuities.push(e.client_at);
+   continue;
   }else if(delayed){
    discontinuities.push(e.client_at);
   }
   if(e.kind==='heartbeat'){
+   if(e.generating==null)discontinuities.push(effAt);
    if(e.generating===1)activityTimes.push(effAt);
-   if(!clockSkew&&!delayed&&(e.generating===0||e.generating===1)){
+   if(!delayed&&(e.generating===0||e.generating===1)){
     liveBeats.push({t:effAt,generating:e.generating});
    }
   }else if(e.kind==='gen_start'||e.kind==='gen_end'||e.kind==='gen_cancel'){
@@ -159,7 +164,10 @@ export function createWebClassifier(events,healthEvents=[],timeoutMs=HEARTBEAT_T
    if(e.run_id){
     const r=runMap.get(e.run_id)??{start:null,finish:null};
     if(e.kind==='gen_start')r.start=r.start===null?effAt:Math.min(r.start,effAt);
-    else r.finish=r.finish===null?effAt:Math.max(r.finish,effAt);
+    else{
+     finishes.push(effAt);
+     r.finish=r.finish===null?effAt:Math.max(r.finish,effAt);
+    }
     runMap.set(e.run_id,r);
    }
   }
@@ -168,17 +176,22 @@ export function createWebClassifier(events,healthEvents=[],timeoutMs=HEARTBEAT_T
  activityTimes.sort((a,b)=>a-b);
  liveBeats.sort((a,b)=>a.t-b.t);
  const liveIdleTimes=liveBeats.filter(b=>b.generating===0).map(b=>b.t);
+ finishes.sort((a,b)=>a-b);
+ // Precompute the farthest confirmed and possible end at each start.
+ // Prefix maxima avoid rescanning years of finished runs per sample.
  const runs=[];
- for(const r of runMap.values()){
-  if(r.start===null)continue;
-  let supersededAt=null;
-  if(r.finish===null){
-   const idx=upperBound(liveIdleTimes,r.start);
-   if(idx<liveIdleTimes.length)supersededAt=liveIdleTimes[idx];
-  }
-  runs.push({start:r.start,finish:r.finish,supersededAt});
+ for(const {start,finish} of runMap.values()){
+  if(start===null)continue;
+  const until=finish??liveIdleTimes[upperBound(liveIdleTimes,start)]??Infinity;
+  const interruption=discontinuities[upperBound(discontinuities,start)]??Infinity;
+  const activeUntil=Math.min(until,interruption,finish===null?start+timeoutMs+1:Infinity);
+  runs.push({start,until,activeUntil});
  }
  runs.sort((a,b)=>a.start-b.start);
+ for(let i=1;i<runs.length;i++){
+  runs[i].until=Math.max(runs[i].until,runs[i-1].until);
+  runs[i].activeUntil=Math.max(runs[i].activeUntil,runs[i-1].activeUntil);
+ }
  const hasInRange=(arr,loExclusive,hiInclusive)=>{
   const idx=upperBound(arr,loExclusive);
   return idx<arr.length&&arr[idx]<=hiInclusive;
@@ -194,23 +207,15 @@ export function createWebClassifier(events,healthEvents=[],timeoutMs=HEARTBEAT_T
    const lastDisc=lastAtOrBefore(discontinuities,startAt);
    const lastBeatIdx=upperBound(liveBeats,startAt,b=>b.t)-1;
    const lastBeat=lastBeatIdx>=0?liveBeats[lastBeatIdx]:null;
-   const beatValid=Boolean(lastBeat&&(lastDisc===null||lastBeat.t>=lastDisc)&&startAt-lastBeat.t<=timeoutMs);
-   if(beatValid&&lastBeat.generating===1)return 'web_active';
-   let hasUnresolvedRun=false;
-   for(const r of runs){
-    if(r.start>startAt)break;
-    if(r.finish!==null){
-     if(r.finish>startAt)return 'web_active';
-     continue;
-    }
-    if(r.supersededAt!==null&&r.supersededAt<=startAt)continue;
-    const discAfterStart=hasInRange(discontinuities,r.start,startAt);
-    if(!discAfterStart&&startAt-r.start<=timeoutMs)return 'web_active';
-    hasUnresolvedRun=true;
-   }
-   if(hasUnresolvedRun)return 'unknown';
+   const beatValid=Boolean(lastBeat&&(lastDisc===null||lastBeat.t>lastDisc)&&startAt-lastBeat.t<=timeoutMs);
+   if(beatValid&&lastBeat.generating===1&&!hasInRange(finishes,lastBeat.t,startAt))return 'web_active';
+   const run=lastAtOrBefore(runs,startAt,r=>r.start);
+   if(run?.activeUntil>startAt)return 'web_active';
+   if(run?.until>startAt)return 'unknown';
    if(hasInRange(discontinuities,startAt,endAt))return 'unknown';
-   if(!beatValid||lastBeat.generating!==0)return 'unknown';
+   // A confirmed finish supersedes an older active beat only after
+   // checking every overlapping run above.
+   if(!beatValid)return 'unknown';
    let prevT=lastBeat.t;
    for(let i=lastBeatIdx+1;i<liveBeats.length&&liveBeats[i].t<=endAt;i++){
     const b=liveBeats[i];
@@ -302,21 +307,31 @@ export function exportData(db,dir){
  fs.mkdirSync(dir,{recursive:true});
  function save(name,fields,rows){
   const encode=x=>x==null?'':'"'+String(x).replaceAll('"','""')+'"';
-  const data=[fields.join(','),...rows.map(r=>fields.map(k=>encode(r[k])).join(','))];
-  fs.writeFileSync(path.join(dir,name+'.csv'),'\uFEFF'+data.join('\r\n')+'\r\n');
+  const fd=fs.openSync(path.join(dir,name+'.csv'),'w');
+  try{
+   let chunk='\uFEFF'+fields.join(',')+'\r\n';
+   for(const r of rows){
+    chunk+=fields.map(k=>encode(r[k])).join(',')+'\r\n';
+    if(chunk.length>=65536){fs.writeFileSync(fd,chunk);chunk=''}
+   }
+   if(chunk)fs.writeFileSync(fd,chunk);
+  }finally{fs.closeSync(fd)}
  }
+ exportHistory(db,save);
  for(const table of ['costs','health','web_events']){
   const q=db.prepare("select datetime(at/1000.0,'unixepoch') as utc,* from "+table+" order by at");
-  save(table,q.columns().map(c=>c.name),q.all());
+  save(table,q.columns().map(c=>c.name),q.iterate());
  }
- const webEvents=db.prepare('select * from web_events order by at,event_id').all();
+ const webEvents=db.prepare('select at,client_at,kind,generating,run_id from web_events order by at').iterate();
  const healthEvents=db.prepare("select at,kind from health where kind in ('clock_gap','stop','previous_exit_unclean') order by at").all();
  const webClassifier=createWebClassifier(webEvents,healthEvents);
  const last=new Map();
- const rows=db.prepare('select * from samples order by at,source,minutes').all().map(s=>{
-  const key=s.minutes,prev=last.get(key),quality=classify(prev,s);last.set(key,s);
-  const web_status=prev&&prev.at<s.at?webClassifier.classify(prev.at,s.at):null;
-  return {...s,utc:new Date(s.at).toISOString(),reset_utc:s.reset?new Date(s.reset*1000).toISOString():null,left:100-s.used,quality,delta_pp:quality==='same_window'?s.used-prev.used:null,web_status};
- });
- save('windows',['utc','source','plan','minutes','used','left','reset_utc','quality','delta_pp','web_status'],rows);
+ function* rows(){
+  for(const s of db.prepare('select * from samples order by at,source,minutes').iterate()){
+   const key=s.minutes,prev=last.get(key),quality=classify(prev,s);last.set(key,s);
+   const web_status=prev&&prev.at<s.at?webClassifier.classify(prev.at,s.at):null;
+   yield {...s,utc:new Date(s.at).toISOString(),reset_utc:s.reset?new Date(s.reset*1000).toISOString():null,left:100-s.used,quality,delta_pp:quality==='same_window'?s.used-prev.used:null,web_status};
+  }
+ }
+ save('windows',['utc','source','plan','minutes','used','left','reset_utc','quality','delta_pp','web_status'],rows());
 }

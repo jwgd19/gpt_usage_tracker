@@ -72,7 +72,7 @@
     .muted { color: var(--muted); }
     .err { color: var(--err); margin-top: 6px; font-size: 12px; min-height: 16px; }
     label { display: block; font-size: 12px; font-weight: 600; margin: 8px 0 4px; }
-    input {
+    input:not([type="checkbox"]) {
       width: 100%;
       padding: 6px 8px;
       border: 1px solid var(--border);
@@ -121,6 +121,13 @@
     <div id="errMsg" class="err"></div>
   </div>
 
+  <div class="card">
+    <label><input type="checkbox" id="historyEnabled" disabled> 同步 Usage 官方窗口历史</label>
+    <div class="row"><span class="muted">最近入库</span><span id="synced">—</span></div>
+    <div class="row"><span class="muted">官方数据截至</span><span id="cutoff">—</span></div>
+    <div id="historyNote" aria-live="polite"></div>
+  </div>
+
   <form id="cfgForm">
     <label for="port">本机端口（127.0.0.1）</label>
     <input id="port" type="number" min="1" max="65535" value="47821" required>
@@ -138,7 +145,7 @@
   </form>
 
   <div class="foot">
-    仅向本机 127.0.0.1 发送生成开始 / 结束 / 取消及每分钟心跳，绝不读取聊天内容、标题、网址或登录凭据。
+    仅发往本机。请确认网页和 Codex 的账号与工作区一致。开启同步后，打开 Usage 时保存窗口用量、来源与模型分组。关闭会清空待发历史，已入库记录保留。
   </div>
 
   <script src="popup.js"></script>

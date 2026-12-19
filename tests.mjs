@@ -76,7 +76,9 @@ test('default location stays compatible, different Codex homes stay separate',()
 });
 test('fresh copy ignores seed, imports only the selected profile and exports locally',()=>{
  const base=path.resolve(dir,'clean');fs.mkdirSync(base);
- for(const f of ['tracker.mjs','client.mjs','rpc.mjs','store.mjs','profiles.mjs','bridge.mjs','autostart.mjs'])fs.copyFileSync(new URL(f,import.meta.url),path.join(base,f));
+ for(const f of ['tracker.mjs','client.mjs','rpc.mjs','store.mjs','profiles.mjs','bridge.mjs','autostart.mjs','official.mjs'])fs.copyFileSync(new URL(f,import.meta.url),path.join(base,f));
+ fs.mkdirSync(path.join(base,'extension'));
+ fs.copyFileSync(new URL('./extension/history-schema.mjs',import.meta.url),path.join(base,'extension/history-schema.mjs'));
  fs.writeFileSync(path.join(base,'seed.jsonl'),'deliberately invalid');
  for(const name of ['alice','bob']){
   const home=path.resolve(dir,name);
@@ -87,6 +89,7 @@ test('fresh copy ignores seed, imports only the selected profile and exports loc
    const result=spawnSync(process.execPath,['tracker.mjs',cmd],{cwd:base,env:{...process.env,CODEX_HOME:home}});
    assert.equal(result.status,0,result.stderr.toString());
   }
+  const nowMs=Date.now();
   const copy=open(path.join(folder,'tracker.sqlite'));
   try{
    assert.equal(copy.prepare('select count(*) n from samples').get().n,0);
@@ -95,8 +98,13 @@ test('fresh copy ignores seed, imports only the selected profile and exports loc
    assert.equal(exportDirs.length,1);
    assert.ok(fs.existsSync(path.join(folder,'exports',exportDirs[0],'web_events.csv')));
    assert.ok(fs.existsSync(path.join(folder,'web-bridge.token')));
-   // Verify 30-day retention removes expired web_events while keeping recent ones
-   const nowMs=Date.now();
+   // Preserve old evidence, expire routine health only
+   const oldTime=nowMs-31*86400000;
+   copy.prepare("INSERT INTO health VALUES(?,'read_ok'),(?,'clock_gap')").run(oldTime,oldTime);
+   sample(copy,'rpc',{at:oldTime,plan:'plus',windows:[[300,11,null]]});
+   copy.prepare("INSERT INTO usage(at,session,position) VALUES(?,'old',2)").run(oldTime);
+   recordHistory(copy,exampleHistory());
+   recordWebEvent(copy,{event_id:'evt_run_0001',kind:'gen_start',tab_key:'tab1',run_id:'run1'},oldTime+10);
    recordWebEvent(copy,{event_id:'evt_old_00001',kind:'heartbeat'},nowMs-31*86400000);
    recordWebEvent(copy,{event_id:'evt_new_00001',kind:'heartbeat'},nowMs-1000);
   }finally{copy.close()}
@@ -104,7 +112,12 @@ test('fresh copy ignores seed, imports only the selected profile and exports loc
   assert.equal(reimp.status,0,reimp.stderr.toString());
   const copy2=open(path.join(folder,'tracker.sqlite'));
   try{
-   assert.deepEqual(copy2.prepare('select event_id from web_events order by at').all().map(r=>r.event_id),['evt_new_00001']);
+   assert.deepEqual(copy2.prepare('select event_id from web_events order by at').all().map(r=>r.event_id),['evt_old_00001','evt_run_0001','evt_new_00001']);
+   assert.equal(copy2.prepare('select count(*) n from official_windows_latest').get().n,1);
+   const oldEvents=copy2.prepare('select * from web_events order by at').all();
+   assert.equal(classifyWebInterval(oldEvents[0].at,oldEvents[0].at+50,oldEvents),'web_active');
+   assert.deepEqual(copy2.prepare('SELECT kind FROM health WHERE at<?').all(nowMs-30*86400000).map(r=>r.kind),['clock_gap']);
+   for(const table of ['usage','samples'])assert.equal(copy2.prepare('SELECT count(*) n FROM '+table+' WHERE at<?').get(nowMs-30*86400000).n,1);
   }finally{copy2.close()}
  }
  assert.notEqual(
@@ -310,7 +323,7 @@ test('extension logic, stop-button debounce detector, and minimal manifest guard
  },nowMs);
  assert.equal(pruned.activeTabs,2);
  assert.equal(pruned.generating,true);
- assert.equal(Object.hasOwn(pruned.tabs,'tab_stale'),false);
+ assert.equal(pruned.tabs.tab_stale.generating,null);
 
  // Bounded queue deduplication
  const q=enqueueEvents([{event_id:'evt_00000001',kind:'heartbeat'}],[
@@ -361,11 +374,12 @@ test('extension logic, stop-button debounce detector, and minimal manifest guard
  det.observe(false);
  pendingFn();
  assert.equal(emitted.at(-1).kind,'gen_cancel');
- // Tab closes mid-generation -> gen_cancel via dispose
+ // Tab closes mid-generation without a confirmed cancel
  clock+=2000;
  det.observe(true);
+ const beforeClose=emitted.length;
  det.dispose();
- assert.equal(emitted.at(-1).kind,'gen_cancel');
+ assert.equal(emitted.length,beforeClose);
  assert.equal(det.isGenerating(),false);
  for(const ev of emitted)assert.ok(validateWebEvent(ev));
 
@@ -637,7 +651,7 @@ test('P0-3 & P0-4 regression: extension isolates queues across config switch, re
  };
 
  const sendMsg=msg=>new Promise(resolve=>{
-  const asyncReply=listeners.msg(msg,{},resolve);
+  const asyncReply=listeners.msg({epoch:localStore.epoch||'initial',...msg},{},resolve);
   if(!asyncReply)setTimeout(()=>resolve(null),25);
  });
 
@@ -663,6 +677,10 @@ test('P0-3 & P0-4 regression: extension isolates queues across config switch, re
   assert.equal(postedToB.some(e=>e.event_id==='evt_a_000001'),false);
   assert.equal(postedToB.every(e=>e.kind==='heartbeat'),true);
 
+  await sendMsg({type:'tab_ping',epoch:'initial',tabKey:'tab_a',generating:true});
+  await sendMsg({type:'web_event',epoch:'initial',tabKey:'tab_a',event:{kind:'gen_end',run_id:'run_a',event_id:'evt_tail_01'}});
+  assert.equal(sessionStore.tabs.tab_a,undefined);
+  assert.equal(sentByUrl.some(s=>s.body?.events.some(e=>e.run_id==='run_a')),false);
   // 4) HTTP 503 preserves queue and succeeds on retry
   sentByUrl.length=0;
   fetchResponder=async()=>({status:503,async json(){return {error:'database_busy'}}});
@@ -701,10 +719,12 @@ test('P0-3 & P0-4 regression: extension isolates queues across config switch, re
 
 test('P1-2 & P2 regression: BFCache reset/pageshow restore and fast linear classifier with readTransaction',()=>{
  // BFCache pagehide(persisted=true) must NOT emit gen_cancel, and pageshow(persisted=true) re-attaches without duplicating
+ let updateSettings;
  const winListeners={},docListeners={},sentMsgs=[];
  let obsCount=0,obsDisconnects=0,stopPresent=true;
  const sandbox={
   globalThis:{},
+  __trackerSettings:{subscribe:fn=>{updateSettings=fn;fn({epoch:'initial'})}},
   crypto:{randomUUID:()=>'11111111-2222-3333-4444-555555555555'},
   chrome:{runtime:{sendMessage:m=>{sentMsgs.push(m);return Promise.resolve()}}},
   document:{
@@ -733,6 +753,12 @@ test('P1-2 & P2 regression: BFCache reset/pageshow restore and fast linear class
  assert.equal(obsCount,2);
  assert.equal(winListeners.pagehide.length,1);
  assert.equal(sentMsgs.some(m=>m.type==='tab_ping'),true);
+ stopPresent=true;sentMsgs.length=0;
+ updateSettings({epoch:'next'});
+ assert.deepEqual(sentMsgs.map(m=>[m.type,m.generating,m.epoch]),[['tab_ping',null,'next']]);
+ winListeners.pagehide[0]({persisted:false});
+ assert.equal(sentMsgs.at(-1).type,'tab_bye');
+ assert.equal(sentMsgs.some(m=>m.type==='web_event'),false);
 
  // P2: pre-indexed classifier handles 10,000 heartbeats x 200 intervals quickly & consistently
  const t0=1766000000000;
@@ -752,6 +778,362 @@ test('P1-2 & P2 regression: BFCache reset/pageshow restore and fast linear class
   readTransaction(expDb,()=>exportData(expDb,expOut));
   assert.ok(fs.existsSync(path.join(expOut,'windows.csv')));
  }finally{expDb.close()}
+});
+
+test('stale and partial coverage, replay, and finished runs preserve uncertainty',()=>{
+ const t=1800000000000;
+ const hb=(at,generating)=>({kind:'heartbeat',at,generating});
+ const classify=(events,a=30,b=50)=>classifyWebInterval(a,b,events);
+ const expired=pruneTabs({a:{lastSeen:t,generating:true}},t+120000);
+ assert.equal(expired.lost,1);
+ assert.equal(validateWebEvent(buildHeartbeat(expired)).generating,null);
+ assert.equal(pruneTabs(expired.tabs,t+180000).generating,null);
+ assert.equal(pruneTabs({...expired.tabs,a:{lastSeen:t+180000,generating:false}},t+180001).generating,false);
+ assert.equal(classify([hb(0,0),hb(20,null)]),'unknown');
+ const start={kind:'gen_start',at:1,run_id:'run1'};
+ const end={kind:'gen_end',at:20,run_id:'run1'};
+ assert.equal(classify([start,hb(5,1),end]),'web_idle');
+ assert.equal(classify([start,hb(5,1),end,{...start,run_id:'run2'}]),'web_active');
+ const replay={...start,at:t,client_at:t-2400000};
+ assert.equal(classify([hb(t-500,0),replay],t-100,t+100),'unknown');
+ assert.equal(classify([replay],t+5,t+500),'unknown');
+ assert.equal(classify([replay,hb(t+1,0)],t+5,t+500),'web_idle');
+});
+
+import {validateHistory,historyBatches,HISTORY_LIMIT} from './extension/history-schema.mjs';
+import {recordHistory} from './official.mjs';
+const hTime=1766000000000;
+function exampleHistory(){
+ return {observed_at:hTime+10000,data_as_of:hTime,coverage_start:hTime-dayMs,
+  coverage_complete:false,approximate:true,boundary_tolerance_seconds:1,
+  periods:[{window_minutes:300,starts_at:hTime-18000000,ends_at:hTime,
+   accounting_complete:true,used_basis_points:194.718156,breakdowns:{
+    surface:{state:'present',rows:[{key:'desktop_app',basis_points:194.718156},{key:'web',basis_points:0}]},
+    model:{state:'present',rows:[{key:'gpt-6.3-astra',basis_points:194.718156}]},
+    turn_trigger:{state:'empty',rows:[]},thread_source:{state:'missing',rows:[]}
+   }}]};
+}
+const dayMs=86400000;
+test('official revisions, changed end, late replay, zeros and CSV on fresh and v2 databases',()=>{
+ for(const legacy of [false,true]){
+  const file=path.join(dir,'revision-'+legacy+'.sqlite');
+  if(legacy){
+   const old=new DatabaseSync(file);
+   old.exec(`CREATE TABLE samples(at INTEGER,source TEXT,plan TEXT,minutes INTEGER,used REAL,reset INTEGER,PRIMARY KEY(at,source,minutes));
+   CREATE TABLE web_events(event_id TEXT PRIMARY KEY,at INTEGER,client_at INTEGER,kind TEXT,tab_key TEXT,run_id TEXT,active_tabs INTEGER,generating INTEGER,ext_version TEXT);
+   INSERT INTO web_events(event_id,at,kind) VALUES('prior',123,'heartbeat');
+   INSERT INTO samples VALUES(1,'rpc','plus',300,1,NULL);
+   PRAGMA user_version=2;`);
+   old.close();
+  }
+  const d=open(file);
+  try{
+   assert.equal(d.prepare('PRAGMA user_version').get().user_version,3);
+   const first=exampleHistory(),p=first.periods[0];
+   assert.equal(recordHistory(d,first).accepted,1);
+   p.breakdowns.surface.rows.reverse();
+   assert.equal(recordHistory(d,first).duplicates,1);
+   const revised=structuredClone(first);
+   revised.observed_at++;
+   revised.periods[0].used_basis_points=488.1152;
+   assert.equal(recordHistory(d,revised).accepted,1);
+   const latest=()=>d.prepare('SELECT * FROM official_windows_latest').all();
+   assert.equal(latest()[0].used_basis_points,488.1152);
+   const reset=structuredClone(revised);
+   reset.data_as_of+=1000;
+   reset.periods[0].ends_at-=5000;
+   reset.periods[0].used_basis_points=0;
+   reset.periods[0].breakdowns.model={state:'invalid',rows:[]};
+   recordHistory(d,reset);
+   first.observed_at+=50000;
+   recordHistory(d,first);
+   assert.equal(latest().length,1);
+   assert.equal(latest()[0].used_basis_points,0);
+   assert.equal(latest()[0].coverage_complete,0);
+   assert.equal(latest()[0].model_state,'invalid');
+   assert.equal(latest()[0].thread_source_state,'missing');
+   assert.equal(latest()[0].turn_trigger_state,'empty');
+   assert.deepEqual(d.prepare('select used_basis_points n from official_window_snapshots order by snapshot_id').all().map(x=>x.n),[194.718156,488.1152,0]);
+   for(const table of ['samples','web_events'])assert.equal(d.prepare('select count(*) n from '+table).get().n,Number(legacy));
+   const out=path.join(dir,'archive-'+legacy);
+   readTransaction(d,()=>exportData(d,out));
+   const csv=name=>fs.readFileSync(path.join(out,'official_'+name+'.csv'),'utf8').trim().split('\r\n');
+   assert.equal(csv('windows').length,2);
+   assert.equal(csv('breakdowns').length,3);
+   assert.match(csv('breakdowns').join(' '),/"web","0"/);
+   const shifted=structuredClone(reset);
+   shifted.periods[0].starts_at+=1000;
+   recordHistory(d,shifted);
+   sample(d,'rpc',{at:hTime-15000,plan:'plus',windows:[[300,30,Math.floor(hTime/1000)+300]]});
+   readTransaction(d,()=>exportData(d,out));
+   const [header,...values]=csv('windows');
+   assert.equal(values.length,2);
+   for(const field of ['overlap_review','reset_review']){
+    const i=header.split(',').indexOf(field);
+    assert.ok(values.every(v=>v.split(',')[i]==='"1"'));
+   }
+   assert.equal(d.prepare('pragma foreign_key_check').all().length,0);
+  }finally{d.close()}
+ }
+});
+test('official bridge enforces boundaries, strict schema and retryable locks',async()=>{
+ const file=path.join(dir,'official-bridge.sqlite');
+ const d=open(file),locker=open(file),token='d'.repeat(64);
+ d.exec('PRAGMA busy_timeout=10');
+ const bridge=createBridge({db:d,port:0,token});
+ const {port}=await bridge.start();
+ const post=(body,origin='chrome-extension://'+'a'.repeat(32),secret=token)=>fetch('http://127.0.0.1:'+port+'/v1/official-history',{
+  method:'POST',headers:{...(origin?{Origin:origin}:{}),Authorization:'Bearer '+secret,'Content-Type':'application/json'},body:JSON.stringify(body)});
+ try{
+  const data=exampleHistory();
+  assert.equal((await post(data,null)).status,403);
+  assert.equal((await post(data,'https://chatgpt.com')).status,403);
+  assert.equal((await post(data,undefined,'bad')).status,401);
+  assert.equal((await post({data:'a'.repeat(65537)})).status,413);
+  assert.equal((await post({...data,extra:'reject'})).status,400);
+  const bad=structuredClone(data.periods[0]);
+  bad.breakdowns.surface.rows[0].private='reject';
+  assert.equal((await post({...data,periods:[data.periods[0],bad]})).status,400);
+  assert.equal(d.prepare('select count(*) n from official_window_snapshots').get().n,0);
+  locker.exec('BEGIN IMMEDIATE');
+  assert.equal((await post(data)).status,503);
+  locker.exec('ROLLBACK');
+  assert.equal((await (await post(data)).json()).accepted,1);
+  assert.equal((await (await post(data)).json()).duplicates,1);
+  const many={...data,periods:Array.from({length:200},()=>data.periods[0])};
+  const split=historyBatches(many);
+  assert.ok(split.length>1);
+  assert.equal(split.flatMap(x=>x.periods).length,200);
+  for(const batch of split)assert.ok(Buffer.byteLength(JSON.stringify(batch))<=HISTORY_LIMIT);
+ }finally{await bridge.close();locker.close();d.close()}
+});
+
+test('passive capture on SPA navigation, direct load and off switch filters private fields',async()=>{
+ const origin='https://chatgpt.com',url=origin+'/backend-api/wham/usage/plan_limit_history';
+ const location={origin,href:origin+'/',pathname:'/'};
+ const data=exampleHistory(),p=data.periods[0],iso=n=>new Date(n).toISOString();
+ const raw={...data,account_id:'PRIVATE',data_as_of:iso(data.data_as_of),coverage_start:iso(data.coverage_start),periods:[
+  {...p,id:'PRIVATE',starts_at:iso(p.starts_at),ends_at:iso(p.ends_at),breakdowns:[
+   {dimension:'surface',rows:[{key:'desktop_app',basis_points:194.718156,extra:'PRIVATE'}]},
+   {dimension:'model',rows:[{key:'rejected email@example.com',basis_points:5}]},
+   {dimension:'turn_trigger',rows:[]}
+  ]}]};
+ let listener,calls=0,clones=0;
+ const sent=[];
+ const window={
+  addEventListener(type,fn){if(type==='message')listener=fn},
+  postMessage(m){sent.push(m)},
+  fetch(input){
+   calls++;
+   const r=new Response(JSON.stringify(raw),{headers:{'content-type':'application/json'}});
+   Object.defineProperty(r,'url',{value:input instanceof Request?input.url:input});
+   const clone=r.clone.bind(r);
+   r.clone=()=>{clones++;return clone()};
+   return Promise.resolve(r);
+  }
+ };
+ const mode=enabled=>listener({origin,source:window,data:{type:'gpttracker:mode',enabled,generation:crypto.randomUUID()}});
+ vm.runInNewContext(fs.readFileSync(new URL('./extension/history-page.js',import.meta.url),'utf8'),
+  {window,location,URL,Request,TextDecoder,setTimeout,clearTimeout});
+ await window.fetch(url);
+ location.pathname='/settings/usage';
+ const first=await window.fetch(new Request(url));
+ assert.equal((await first.json()).periods.length,1);
+ mode(true);
+ await new Promise(resolve=>setTimeout(resolve,20));
+ const payload=sent.at(-1).payload;
+ assert.ok(validateHistory(payload));
+ assert.equal(JSON.stringify(payload).includes('PRIVATE'),false);
+ assert.equal(payload.periods[0].breakdowns.model.state,'invalid');
+ assert.equal(payload.periods[0].breakdowns.turn_trigger.state,'empty');
+ assert.equal(payload.periods[0].breakdowns.thread_source.state,'missing');
+ await window.fetch(url+'?a=1');
+ await window.fetch(url+'/other');
+ await window.fetch(url.replace(origin,'https://example.invalid'));
+ await window.fetch(url,{method:'POST'});
+ mode(false);
+ await window.fetch(url);
+ assert.equal(calls,7);
+ assert.equal(clones,2);
+});
+
+test('official queue retries 503, ignores expired generations and purges disabled data',async()=>{
+ const {syncHistory,resetHistory}=await import('./extension/history-queue.mjs');
+ const prevChrome=globalThis.chrome,prevFetch=globalThis.fetch;
+ const local={config:{token:'b'.repeat(64),port:47821},epoch:'new',historyEpoch:'h'};
+ const session={};
+ const area=bag=>({get:async()=>structuredClone(bag),set:async patch=>Object.assign(bag,structuredClone(patch))});
+ globalThis.chrome={storage:{local:area(local),session:area(session)}};
+ let code=503,calls=0;
+ globalThis.fetch=async(url,opts)=>{
+  calls++;
+  assert.match(url,/127\.0\.0\.1:47821\/v1\/official-history$/);
+  assert.ok(validateHistory(JSON.parse(opts.body)));
+  return {status:code,json:async()=>({ok:true,accepted:1,duplicates:0})};
+ };
+ try{
+  const msg={epoch:'new',historyEpoch:'h',payload:exampleHistory()};
+  await syncHistory({...msg,epoch:'old'});
+  await syncHistory({...msg,historyEpoch:'expired'});
+  assert.equal(calls,0);
+  await syncHistory(msg);
+  assert.equal(session.historyQueue.length,1);
+  code=200;
+  await syncHistory();
+  assert.equal(session.historyQueue.length,0);
+  assert.equal(local.historyStatus.cutoff,hTime);
+  assert.equal(local.historyStatus.complete,false);
+  code=503;
+  await syncHistory(msg);
+  local.historyEnabled=false;
+  await resetHistory(false);
+  assert.equal(session.historyQueue.length,0);
+  await syncHistory(msg);
+  assert.equal(calls,3);
+ }finally{globalThis.chrome=prevChrome;globalThis.fetch=prevFetch}
+});
+
+test('manifest injection through isolated relay to worker, loopback and SQLite',async()=>{
+ const manifest=JSON.parse(fs.readFileSync(new URL('./extension/manifest.json',import.meta.url)));
+ assert.equal(manifest.version,'0.2.0');
+ const scripts=manifest.content_scripts.filter(c=>c.run_at==='document_start'&&c.matches.includes('https://chatgpt.com/*'));
+ const d=open(':memory:'),secret='e'.repeat(64),bridge=createBridge({db:d,token:secret,port:0});
+ const {port}=await bridge.start();
+ const origChrome=globalThis.chrome,origFetch=globalThis.fetch;
+ const local={config:{port,token:secret}},session={};
+ const storage=data=>({get:async keys=>Object.fromEntries([keys].flat().map(k=>[k,structuredClone(data[k])])),set:async values=>Object.assign(data,structuredClone(values))});
+ const noop={addListener(){}};
+ let handler,notify;
+ const origin='https://chatgpt.com',pathname='/settings/usage',href=origin+pathname;
+ const sender={tab:{id:11},frameId:0,url:href};
+ const send=(msg,source=sender)=>new Promise(resolve=>{
+  if(!handler(msg,source,resolve))resolve();
+ });
+ const listeners=[],messages=[];
+ const window={
+  addEventListener(type,fn){if(type==='message')listeners.push(fn)},
+  postMessage(data,target){
+   assert.equal(target,origin);
+   messages.push(data);
+   queueMicrotask(()=>listeners.forEach(fn=>fn({source:window,origin,data:structuredClone(data)})));
+  }
+ };
+ const messageBus={sendMessage:send,onMessage:{addListener(fn){notify=fn}}};
+ const env={location:{origin,pathname,href},window,crypto,performance,URL,Request,TextDecoder,setTimeout,clearTimeout};
+ const page=vm.createContext({...env}),isolated=vm.createContext({...env,chrome:{runtime:messageBus}});
+ const raw={data_as_of:new Date(hTime).toISOString(),coverage_complete:false,approximate:true,
+  periods:[{window_minutes:300,starts_at:new Date(hTime-18000000).toISOString(),
+   ends_at:new Date(hTime).toISOString(),used_basis_points:488.1152,accounting_complete:true,
+   breakdowns:[{dimension:'surface',rows:[{key:'unknown',basis_points:488.1152}]}]}]};
+ window.fetch=async url=>{
+  const res=new Response(JSON.stringify(raw),{headers:{'Content-Type':'application/json; charset=utf-8'}});
+  Object.defineProperty(res,'url',{value:url});
+  return res;
+ };
+ globalThis.chrome={runtime:{getManifest:()=>manifest,onMessage:{addListener(fn){handler=fn}},onInstalled:noop,onStartup:noop},
+  alarms:{get:async()=>true,onAlarm:noop},tabs:{onRemoved:noop,query:async()=>[sender.tab],sendMessage:async(id,m)=>notify(m)},
+  storage:{local:storage(local),session:storage(session)}};
+ globalThis.fetch=(url,options)=>{
+  assert.equal(url,'http://127.0.0.1:'+port+'/v1/official-history');
+  options.headers.Origin='chrome-extension://'+'a'.repeat(32);
+  return origFetch(url,options);
+ };
+ try{
+  await import('./extension/background.js?integration');
+  for(const script of scripts)for(const file of script.js){
+   vm.runInContext(fs.readFileSync(new URL('./extension/'+file,import.meta.url),'utf8'),script.world==='MAIN'?page:isolated);
+  }
+  const endpoint=origin+'/backend-api/wham/usage/plan_limit_history';
+  await window.fetch(endpoint);
+  for(let i=0;i<100&&!local.historyStatus?.synced;i++)await new Promise(r=>setTimeout(r,10));
+  assert.equal(local.historyStatus?.cutoff,hTime);
+  assert.equal(d.prepare('SELECT used_basis_points FROM official_windows_latest').get().used_basis_points,488.1152);
+  assert.ok(!JSON.stringify(messages).includes(secret));
+  assert.equal(await send({type:'get_state'}),undefined);
+  await send({type:'set_history',enabled:false},{});
+  await new Promise(r=>setImmediate(r));
+  assert.equal(messages.at(-1).enabled,false);
+  await window.fetch(endpoint);
+  await new Promise(r=>setImmediate(r));
+  assert.equal(messages.filter(m=>m.type==='gpttracker:history').length,1);
+ }finally{
+  globalThis.chrome=origChrome;globalThis.fetch=origFetch;
+  await bridge.close();d.close();
+ }
+});
+
+test('future model slugs accepted, stale same-cutoff replay does not revert latest, and discarded tabs clear tombstones',async()=>{
+ // 1) Future model names like astra-7 / deep_research accepted; unsafe text rejected
+ const future=exampleHistory();
+ future.periods[0].breakdowns.model={state:'present',rows:[{key:'astra-7',basis_points:120},{key:'deep_research',basis_points:74.718156}]};
+ future.periods[0].breakdowns.surface={state:'present',rows:[{key:'desktop-app-2',basis_points:194.718156}]};
+ assert.ok(validateHistory(future,hTime+20000));
+ const unsafe=structuredClone(future);
+ unsafe.periods[0].breakdowns.model.rows[0].key='bad model/url';
+ assert.throws(()=>validateHistory(unsafe,hTime+20000),/invalid_history/);
+
+ // 2) Replaying stale snapshot at same data_as_of must NOT revert newer revision in official_windows_latest
+ const revPath=path.join(dir,'same-cutoff-replay.sqlite');
+ const rdb=open(revPath);
+ try{
+  const v1=exampleHistory();
+  recordHistory(rdb,v1,hTime+10000);
+  const v2=structuredClone(v1);
+  v2.observed_at+=1000;
+  v2.periods[0].used_basis_points=488.1152;
+  recordHistory(rdb,v2,hTime+11000);
+  // Stale cached tab replays v1 with much later observed_at
+  const v1Replay=structuredClone(v1);
+  v1Replay.observed_at+=60000;
+  assert.equal(recordHistory(rdb,v1Replay,hTime+70000).duplicates,1);
+  assert.equal(rdb.prepare('SELECT used_basis_points FROM official_windows_latest').get().used_basis_points,488.1152);
+ }finally{rdb.close()}
+
+ // 3) Chrome Memory Saver discarded tab & navigated-away tab clear tombstone, while live frozen tab stays lost
+ const prevChrome=globalThis.chrome,prevFetch=globalThis.fetch;
+ const local={config:{port:47821,token:'e'.repeat(64)},epoch:'ep1'};
+ const oldTs=Date.now()-200000;
+ const session={tabs:{
+  discarded_tab:{lastSeen:oldTs,tabId:101,generating:false},
+  navigated_tab:{lastSeen:oldTs,tabId:102,generating:false},
+  frozen_tab:{lastSeen:oldTs,tabId:103,generating:false}
+ },queue:[]};
+ const tabState={
+  101:{id:101,discarded:true,url:'https://chatgpt.com/'},
+  102:{id:102,discarded:false,url:'https://example.com/'},
+  103:{id:103,discarded:false,url:'https://chatgpt.com/'}
+ };
+ const bag=obj=>({async get(k){return typeof k==='string'?{[k]:obj[k]}:Object.fromEntries(k.map(x=>[x,obj[x]]))},async set(x){Object.assign(obj,x)}});
+ let onMsg,onAlarm;
+ const sentBeats=[];
+ globalThis.chrome={
+  runtime:{getManifest:()=>({version:'0.2.0'}),onMessage:{addListener(fn){onMsg=fn}},onInstalled:{addListener(){}},onStartup:{addListener(){}}},
+  alarms:{async get(){return true},create(){},onAlarm:{addListener(fn){onAlarm=fn}}},
+  tabs:{onRemoved:{addListener(){}},onUpdated:{addListener(){}},async get(id){if(!tabState[id])throw Error('gone');return tabState[id]}},
+  storage:{local:bag(local),session:bag(session)}
+ };
+ globalThis.fetch=async(url,opts)=>{
+  if(url.endsWith('/v1/events'))sentBeats.push(...JSON.parse(opts.body).events);
+  return {status:200,async json(){return {ok:true}}};
+ };
+ try{
+  await import('./extension/background.js?reconcile='+Date.now());
+  // Trigger get_state -> discarded_tab and navigated_tab cleaned up, frozen_tab still lost
+  const st1=await new Promise(resolve=>onMsg({type:'get_state'},{},resolve));
+  assert.equal(st1.status.activeTabs,0);
+  assert.equal(st1.status.lostTabs,1);
+  assert.deepEqual(Object.keys(session.tabs),['frozen_tab']);
+  // Now Chrome discards frozen_tab too -> next heartbeat recovers cleanly to generating: false (web_idle)
+  tabState[103].discarded=true;
+  onAlarm({name:'gpttracker-heartbeat'});
+  await new Promise(r=>setTimeout(r,30));
+  assert.deepEqual(Object.keys(session.tabs),[]);
+  assert.equal(sentBeats.at(-1).generating,false);
+  assert.equal(sentBeats.at(-1).active_tabs,0);
+ }finally{
+  globalThis.chrome=prevChrome;
+  globalThis.fetch=prevFetch;
+ }
 });
 
 test.after(()=>{db.close();fs.rmSync(dir,{recursive:true})});

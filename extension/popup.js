@@ -23,17 +23,36 @@ function renderStatus(status={}){
  badgeText.textContent=LABELS[state]||'未知';
  lastBeat.textContent=status.lastHeartbeatAt?new Date(status.lastHeartbeatAt).toLocaleTimeString():'暂无';
  const tabs=status.activeTabs??0;
- activeTabs.textContent=tabs>0?`${tabs} 个`:'0（旧标签请刷新）';
+ activeTabs.textContent=status.lostTabs?tabs+' 个，失联 '+status.lostTabs:tabs>0?tabs+' 个':'0（旧标签请刷新）';
  const q=status.queueSize??0,dropped=status.droppedCount??0;
  queueSize.textContent=dropped>0?`${q} / 丢弃 ${dropped}（存在缺口）`:String(q);
  errMsg.textContent=status.lastError||'';
 }
 
+const historyToggle=document.getElementById('historyEnabled');
+function renderHistory(enabled,h={}){
+ historyToggle.checked=enabled;
+ historyToggle.disabled=false;
+ for(const id of ['synced','cutoff'])document.getElementById(id).textContent=h[id]?new Date(h[id]).toLocaleString():'暂无';
+ const coverage=h.complete===true?'覆盖完整':h.complete===false?'覆盖不完整':'覆盖未知';
+ const info=h.synced?coverage+(h.approximate===true?' · 近似值':''):'请打开或刷新 Usage → Analytics';
+ document.getElementById('historyNote').textContent=enabled?[info,h.queued?'待发送 '+h.queued:'',h.error].filter(Boolean).join(' · '):'已关闭，不影响网页活动标记';
+}
+historyToggle.addEventListener('change',async()=>{
+ historyToggle.disabled=true;
+ await chrome.runtime.sendMessage({type:'set_history',enabled:historyToggle.checked});
+ const state=await chrome.runtime.sendMessage({type:'get_state'});
+ renderHistory(state.historyEnabled,state.historyStatus);
+});
+chrome.storage.onChanged.addListener((changes,area)=>{
+ if(area==='local'&&changes.historyStatus)renderHistory(historyToggle.checked,changes.historyStatus.newValue);
+});
 chrome.runtime.sendMessage({type:'get_state'}).then(res=>{
  if(!res)return;
  portInput.value=String(res.config?.port??47821);
  tokenInput.value=res.config?.token??'';
  renderStatus(res.status);
+ renderHistory(res.historyEnabled,res.historyStatus);
 });
 
 toggleBtn.addEventListener('click',()=>{

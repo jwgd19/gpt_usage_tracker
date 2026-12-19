@@ -2,22 +2,32 @@
  const api=globalThis.__gpttrackerDetector;
  if(!api)return;
 
- const tabKey=crypto.randomUUID();
+ let tabKey=crypto.randomUUID(),epoch,blocked=false;
  const send=msg=>{
   try{
-   const p=chrome.runtime.sendMessage(msg);
+   const p=chrome.runtime.sendMessage({...msg,epoch});
    if(p&&typeof p.catch==='function')p.catch(()=>{});
   }catch{}
  };
 
  const hasStopButton=()=>Boolean(document.querySelector(api.STOP_SELECTOR));
- const detector=api.createDetector({
+ const makeDetector=()=>api.createDetector({
   tabKey,
   onEvent(event){
    send({type:'web_event',tabKey,event});
   }
  });
 
+ let detector=makeDetector();
+ function observe(){
+  const stopping=hasStopButton();
+  if(!stopping)blocked=false;
+  if(!blocked)detector.observe(stopping);
+ }
+ function ping(){
+  observe();
+  send({type:'tab_ping',tabKey,generating:blocked?null:detector.isGenerating()});
+ }
  let running=false;
  let checkTimer=null;
  let pingInterval=null;
@@ -25,7 +35,7 @@
   if(!running||checkTimer!==null)return;
   checkTimer=setTimeout(()=>{
    checkTimer=null;
-   if(running)detector.observe(hasStopButton());
+   if(running)observe();
   },100);
  };
 
@@ -37,12 +47,8 @@
   if(document.documentElement){
    observer.observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['data-testid','aria-label']});
   }
-  detector.observe(hasStopButton());
-  send({type:'tab_ping',tabKey,generating:detector.isGenerating()});
-  pingInterval=setInterval(()=>{
-   detector.observe(hasStopButton());
-   send({type:'tab_ping',tabKey,generating:detector.isGenerating()});
-  },45000);
+  ping();
+  pingInterval=setInterval(ping,45000);
  }
 
  function stop(){
@@ -68,8 +74,19 @@
  });
 
  window.addEventListener('pageshow',e=>{
-  if(e?.persisted||!running)start();
+  if(epoch!==undefined&&!running)start();
  });
 
- start();
+ globalThis.__trackerSettings.subscribe(settings=>{
+  if(epoch===settings.epoch)return;
+  if(epoch!==undefined){
+   blocked=detector.isGenerating()||hasStopButton();
+   detector.reset();
+   tabKey=crypto.randomUUID();
+   detector=makeDetector();
+  }
+  epoch=settings.epoch;
+  if(running)ping();
+  else start();
+ });
 })();

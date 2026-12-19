@@ -31,9 +31,11 @@ The command-line status messages are in Chinese. The collector checks JSONL and 
 ### Configuration and privacy
 
 - **CLI discovery.** GPTtracker checks `TRACKER_CLI`, the Windows app package, then `codex.exe` on PATH. For `cli_missing`, set `TRACKER_CLI` to the absolute path of a trusted official executable. For `login`, sign in again. Restart the collector after either change.
-- **Storage.** The default source is `~/.codex/sessions`. The database is `tracker.sqlite` in the project folder. The collector retains 30 days of records. CSV exports remain until you remove them.
+- **Storage.** The default source is `~/.codex/sessions`. The database is `tracker.sqlite` in the project folder. Usage, web events, official history and quality evidence are retained until manual removal. Routine health records and inactive cursors expire after 30 days. Local log scans still look back 30 days. CSV exports remain until you remove them.
 - **Multiple accounts.** Use a separate signed-in `CODEX_HOME` with an absolute path for each account. Custom homes use separate directories under `profiles/`. Use the same environment for all commands. Switching accounts within one home can mix their histories. Older databases are not merged automatically.
-- **Optional Chrome web marker (`extension/`).** When running, the collector listens on `127.0.0.1:47821` (override with `TRACKER_WEB_PORT`, or set `off` to disable) with a per-profile random token stored in `web-bridge.token`. Load `extension/` as an unpacked Chrome MV3 extension at `chrome://extensions`, double-click `WebToken.cmd`, and paste the token into the extension popup. Refresh any already-open ChatGPT tabs after loading so the page detector attaches. It only observes generation start/end/cancel and 1-minute heartbeats—never chat text, titles, URLs, or login cookies. When Chrome, the extension, or the local bridge is offline or delayed, intervals are marked `unknown` (never assumed idle). `web_idle` only means no web generation was observed in monitored Chrome tabs; mobile apps, other browsers, incognito tabs, or UI changes are outside its scope, and raw `web_events` counts should not be treated as exact turn counts when the same chat is open in multiple tabs.
+- **Optional Chrome web marker (`extension/`).** When running, the collector listens on `127.0.0.1:47821` (override with `TRACKER_WEB_PORT`, or set `off` to disable) with a per-profile random token stored in `web-bridge.token`. Load `extension/` as an unpacked Chrome MV3 extension at `chrome://extensions`, double-click `WebToken.cmd`, and paste the token into the extension popup. Refresh any already-open ChatGPT tabs after loading so the page detector attaches. It detects generation through stop-button changes and minute heartbeats. Lost coverage can produce `unknown`. `web_idle` only means no web generation was observed in monitored Chrome tabs; mobile apps, other browsers, incognito tabs, or UI changes are outside its scope, and raw `web_events` counts should not be treated as exact turn counts when the same chat is open in multiple tabs.
+- **Usage history (on by default once paired).** With the same account and workspace in Chrome and Codex, open [Usage → Analytics](https://chatgpt.com/settings/usage?tab=analytics). The extension observes only the page’s own window history fetch. No extra account requests. Check the popup for last sync, source cutoff and coverage. Refresh if the page used cached data. Turning off history clears pending history batches and leaves activity markers enabled. See [Privacy](PRIVACY.md).
+- **Upgrade to 0.2.0.** Stop the old collector, wait for shutdown, and back up the data directory before opening the new version. Start the new collector, reload the unpacked extension and refresh existing ChatGPT tabs. The first database open upgrades the schema to v3. Keep the entire project together, including `extension/history-schema.mjs`.
 - **Sharing.** The official CLI handles authentication and contacts OpenAI. GPTtracker does not send model prompts or store chat text. Usage timestamps and exports can reveal activity patterns. Do not share the entire working folder. See [Privacy](PRIVACY.md) and [Security](SECURITY.md).
 
 ### Reading the exports
@@ -43,6 +45,8 @@ The command-line status messages are in Chinese. The collector checks JSONL and 
 | `windows.csv` | Account snapshots from direct queries (`rpc`) and local logs (`log`). `delta_pp` measures net percentage points used. Resets, recoveries, and gaps over 35 minutes can leave it blank. `web_status` is `web_idle` (no generation observed in monitored Chrome tabs with continuous live heartbeats), `web_active`, or `unknown` (offline/delayed/gap). |
 | `costs.csv` | Local token increments. Input includes cached tokens and output includes reasoning. `standard_usd` estimates equivalent standard API cost. It cannot predict subscription deductions. |
 | `web_events.csv` | Minimal ChatGPT web activity markers (`gen_start`, `gen_end`, `gen_cancel`, `heartbeat`) with ephemeral random tab/run IDs. |
+| `official_windows.csv` | Latest revision per window length and start. Times in Unix milliseconds. 100 basis points = 1 percentage point. Check overlap, reset, completeness and approximation flags. |
+| `official_breakdowns.csv` | Join within the same export by `snapshot_id`. Compare dimensions individually. Never sum across them. |
 | `health.csv` | Polls, errors, and clock gaps. Check `clock_gap` before comparing samples across sleep. |
 
 The price table uses standard rates as of December 17, 2026 for [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra), [GPT-6.2 Astra](https://developers.openai.com/api/docs/models/gpt-6.2-astra), and [GPT-6.2 Sol](https://developers.openai.com/api/docs/models/gpt-6.2-sol). Long-context rates apply above 272,000 input tokens per request. Unsupported estimates are blank. Rounded percentages limit precision.
@@ -80,9 +84,11 @@ GPTtracker 是一款 Windows 本地用量记录工具。它记录 **ChatGPT 和 
 ### 配置与隐私
 
 - **CLI 查找**依次使用 `TRACKER_CLI`、Windows 应用包和 PATH 中的 `codex.exe`。遇到 `cli_missing`，将 `TRACKER_CLI` 设为可信官方程序的绝对路径。遇到 `login`，请重新登录。完成后重启采集器。
-- **存储位置**默认读取 `~/.codex/sessions`，数据库为项目根目录下的 `tracker.sqlite`。数据库滚动保留 30 天，CSV 需手动清理。
+- **存储位置**默认读取 `~/.codex/sessions`，数据库为项目根目录下的 `tracker.sqlite`。用量、网页事件、官方历史和关键质量记录长期保留。普通健康记录与过期游标保留 30 天，本机日志仍只回看 30 天。CSV 需手动清理。
 - **多账户**请为每个账户使用独立且已登录的 `CODEX_HOME` 绝对路径。自定义目录的数据分别保存在 `profiles/` 下。启动、停止、查看和导出须使用同一环境。在同一配置内切换账户可能混合历史。旧版数据库不会自动合并。
-- **可选 Chrome 网页活动标记（`extension/`）**采集器运行时默认在 `127.0.0.1:47821` 启动仅限本机的接收窗口（可用 `TRACKER_WEB_PORT` 改端口或设为 `off` 关闭），并在各自数据目录生成独立随机密钥 `web-bridge.token`。在 Chrome 打开 `chrome://extensions` 开启开发者模式并“加载已解压的扩展程序”指向 `extension/`，双击 `WebToken.cmd` 复制密钥填入插件弹窗即可；加载后请刷新已打开的旧 ChatGPT 标签页以挂载页面检测。插件仅监测网页端“生成开始/结束/取消”和每分钟心跳，不读取聊天正文、标题、网址或登录凭据；Chrome、插件或本地连接离线/延迟补发时，对应区间一律标为 `unknown`（绝不误作空闲）。`web_idle` 仅表示受监测的 Chrome 标签页未观察到网页生成，不能排除手机 App、其他浏览器、无痕窗口或网页改版的影响；同一对话在多标签打开时，原始 `web_events` 条数也不代表精确生成次数。
+- **可选 Chrome 网页活动标记（`extension/`）**采集器运行时默认在 `127.0.0.1:47821` 启动仅限本机的接收窗口（可用 `TRACKER_WEB_PORT` 改端口或设为 `off` 关闭），并在各自数据目录生成独立随机密钥 `web-bridge.token`。在 Chrome 打开 `chrome://extensions` 开启开发者模式并“加载已解压的扩展程序”指向 `extension/`，双击 `WebToken.cmd` 复制密钥填入插件弹窗即可；加载后请刷新已打开的旧 ChatGPT 标签页以挂载页面检测。扩展通过停止按钮变化和每分钟心跳判断网页活动，覆盖不足可能标为 `unknown`。`web_idle` 仅表示受监测的 Chrome 标签页未观察到网页生成，不能排除手机 App、其他浏览器、无痕窗口或网页改版的影响；同一对话在多标签打开时，原始 `web_events` 条数也不代表精确生成次数。
+- **官方历史同步**配对后默认开启。确认网页和 Codex 账号及工作区一致，打开 [Usage → Analytics](https://chatgpt.com/settings/usage?tab=analytics)。扩展仅观察页面已有的窗口历史请求，不额外查询账户。弹窗显示最近入库、官方截止时间和覆盖状态。缓存命中可能没有新请求，可刷新页面。关闭开关会清空未发送的历史，网页活动标记继续工作。
+- **升级至 0.2.0** 先停止旧采集器，等待退出，备份数据目录。保留完整项目（含 `extension/history-schema.mjs`），再启动新版、在 Chrome 扩展管理页重新加载扩展并刷新已有 ChatGPT 标签。新版首次打开数据库时自动升级到 v3。旧版已清理的数据无法凭空恢复。
 - **分享前**请注意，官方 CLI 负责登录和联网查询。GPTtracker 不向模型发送提示词，也不保存聊天正文，但用量时间和导出文件可能暴露活动规律。请勿分享整个工作目录。详见[隐私说明](PRIVACY.md)和[安全反馈](SECURITY.md)。
 
 ### 如何解读导出数据
@@ -92,7 +98,11 @@ GPTtracker 是一款 Windows 本地用量记录工具。它记录 **ChatGPT 和 
 | `windows.csv` | 账户快照。独立查询标为 `rpc`，本机日志附带的快照标为 `log`。`delta_pp` 是净消耗百分点。遇到重置、回补或超过 35 分钟的间隔时可能留空。`web_status` 根据实时心跳标出 `web_idle`（受监测 Chrome 连续在线且未观察到网页生成）、`web_active`（观察到网页生成）或 `unknown`（断线/延迟补发/缺口）。 |
 | `costs.csv` | 本机 Token 增量。输入已含缓存，输出已含推理。`standard_usd` 按标准 API 费率估算，不能用来计算订阅实际扣费。 |
 | `web_events.csv` | 极简网页活动标记（`gen_start`、`gen_end`、`gen_cancel`、`heartbeat`）及内存级随机临时标签/运行编号。 |
+| `official_windows.csv` | 按窗口长度和起点取最新修订。时间为 Unix 毫秒，100 基点等于 1 个百分点。请检查覆盖、近似、记账完整性和复核标志。 |
+| `official_breakdowns.csv` | 在同次导出内按 `snapshot_id` 关联。来源、模型、发起方式、会话来源分别统计，不能跨维度相加。 |
 | `health.csv` | 查询、错误及时间间隔事件。对比休眠前后的样本时请检查 `clock_gap`。 |
+
+官方历史与实时快照分开保存。先按官方截止时间，再按观察时间选取版本。提前重置可能改变结束时间。起点变动造成的重叠标为 `overlap_review=1`。窗口内 RPC 重置时间存在明显差异时 `reset_review=1`，无可比样本留空。复核标记不能判定账户身份。分组状态区分有数据（present）、空（empty）、缺失（missing）、无效（invalid）。Unknown 不能直接归给定时任务，桌面用量也不保证全由本机 Codex 产生。
 
 估价基准为 2026 年 12 月 17 日的标准费率，覆盖 [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra)、[GPT-6.2 Astra](https://developers.openai.com/api/docs/models/gpt-6.2-astra) 和 [GPT-6.2 Sol](https://developers.openai.com/api/docs/models/gpt-6.2-sol)。单次输入超过 272,000 Token 时采用长上下文费率。无法可靠估价时金额留空。额度百分比有取整误差。
 

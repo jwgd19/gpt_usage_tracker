@@ -72,14 +72,8 @@
    cancelAt=0;
   }
 
-  function dispose(){
-   clearTimer();
-   if(activeRunId===null)return null;
-   const runId=activeRunId;
-   activeRunId=null;
-   cancelAt=0;
-   return emit('gen_cancel',runId);
-  }
+  // Leaving the document is not evidence of a user cancellation.
+  function dispose(){reset()}
 
   return {
    observe,

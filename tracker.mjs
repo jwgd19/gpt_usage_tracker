@@ -29,7 +29,7 @@ function ingest(){
  const r=fs.existsSync(root)?scan(db,root,cut):{changed:0,errors:0,missingSessions:true};
  if(r.errors)event('scan_errors_'+r.errors);
  transaction(db,()=>{
-  for(const table of ['samples','usage','health','web_events'])db.prepare('delete from '+table+' where at<?').run(cut);
+  db.prepare("DELETE FROM health WHERE at<? AND kind NOT IN ('clock_gap','stop','previous_exit_unclean','counter_reset','invalid_delta','scan_failed') AND kind NOT LIKE 'scan_errors_%'").run(cut);
   db.prepare('delete from cursors where mtime<?').run(cut);
  });
  return r;
@@ -44,6 +44,8 @@ function status(){
   const w=db.prepare('select * from samples where minutes=? order by at desc limit 1').get(m);
   if(w)console.log(m===300?'5 小时':'周额度',100-w.used+'% 剩余','观测',new Date(w.at).toLocaleString(),'重置',w.reset?new Date(w.reset*1000).toLocaleString():'未知',w.source.split(':')[0]);
  }
+ const latest=db.prepare('SELECT max(data_as_of) AS cutoff,max(received_at) AS synced FROM official_window_snapshots').get();
+ if(latest.synced)console.log('官方历史最近入库',new Date(latest.synced).toLocaleString(),'最新数据截至',new Date(latest.cutoff).toLocaleString());
  const hb=db.prepare("select at,active_tabs,generating from web_events where kind='heartbeat' order by at desc limit 1").get();
  console.log('网页心跳',hb?(now()-hb.at<=HEARTBEAT_TIMEOUT_MS?'在线':'离线/未知')+'  最近 '+new Date(hb.at).toLocaleString()+(hb.active_tabs!=null?'  标签 '+hb.active_tabs:''):'暂无记录（未知）');
  console.table(db.prepare('select model,count(*) as increments,sum(input) as input,sum(cached) as cached,sum(output) as output,round(sum(standard_usd),4) as standard_usd from costs group by model').all());

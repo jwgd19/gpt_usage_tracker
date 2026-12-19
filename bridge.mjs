@@ -1,3 +1,5 @@
+import {recordHistory} from './official.mjs';
+import {HISTORY_LIMIT} from './extension/history-schema.mjs';
 import http from 'node:http';
 import fs from 'node:fs';
 import {randomBytes,timingSafeEqual} from 'node:crypto';
@@ -72,9 +74,11 @@ export function createBridge({db,token,port=DEFAULT_WEB_PORT,now=()=>Date.now()}
   if(!authorized(req.headers.authorization,token))return send(401,{error:'unauthorized'});
   if(rawUrl==='/v1/health'){
    if(req.method!=='GET')return send(405,{error:'method_not_allowed'});
-   return send(200,{ok:true,service:'gpttracker',version:'0.1.0',now:Math.floor(now())});
+   return send(200,{ok:true,service:'gpttracker',version:'0.2.0',now:Math.floor(now())});
   }
-  if(rawUrl==='/v1/events'){
+  const history=rawUrl==='/v1/official-history';
+  if(history||rawUrl==='/v1/events'){
+   if(history&&!origin)return send(403,{error:'forbidden_origin'});
    if(req.method!=='POST')return send(405,{error:'method_not_allowed'});
    const ct=String(req.headers['content-type']||'').split(';')[0].trim().toLowerCase();
    if(ct!=='application/json')return send(415,{error:'unsupported_media_type'});
@@ -83,7 +87,7 @@ export function createBridge({db,token,port=DEFAULT_WEB_PORT,now=()=>Date.now()}
    req.on('data',chunk=>{
     if(tooLarge)return;
     size+=chunk.length;
-    if(size>MAX_BODY_BYTES){
+    if(size>(history?HISTORY_LIMIT:MAX_BODY_BYTES)){
      tooLarge=true;
      send(413,{error:'payload_too_large'},{Connection:'close'});
      req.resume();
@@ -104,6 +108,7 @@ export function createBridge({db,token,port=DEFAULT_WEB_PORT,now=()=>Date.now()}
     }
     try{
      const summary=transaction(db,()=>{
+      if(history)return recordHistory(db,parsed,now());
       let accepted=0,duplicates=0;
       const at=now();
       for(const item of items){

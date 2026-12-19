@@ -9,6 +9,7 @@
     "node": ">=24"
   },
   "scripts": {
+    "report": "node --no-warnings report.mjs",
     "start": "node tracker.mjs run",
     "status": "node tracker.mjs status",
     "stop": "node tracker.mjs stop",

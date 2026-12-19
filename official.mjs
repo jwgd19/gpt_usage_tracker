@@ -59,10 +59,10 @@ export function recordHistory(db,data,now=Date.now()){
  return {accepted,duplicates:data.periods.length-accepted};
 }
 
-export function exportHistory(db,save){
+export function officialWindows(db){
  // Only effective revisions are included. Flag shifted/overlapping windows
  // for review instead of treating them as independent quota periods.
- const windows=db.prepare(`WITH ordered AS (
+ return db.prepare(`WITH ordered AS (
  SELECT *,max(ends_at) OVER (PARTITION BY window_minutes ORDER BY starts_at
  ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS prev_end,
  lead(starts_at) OVER (PARTITION BY window_minutes ORDER BY starts_at) AS next_start
@@ -74,6 +74,10 @@ export function exportHistory(db,save){
     AND at>=ordered.starts_at AND at<ordered.ends_at AND at<=ordered.data_as_of
     AND reset IS NOT NULL) AS reset_review,
  used_basis_points / 100.0 AS used_percent FROM ordered ORDER BY starts_at,window_minutes`);
+}
+
+export function exportHistory(db,save){
+ const windows=officialWindows(db);
  save('official_windows',windows.columns().map(c=>c.name).filter(k=>!['prev_end','next_start','content_hash'].includes(k)),windows.iterate());
  const details=db.prepare(`SELECT b.* FROM official_windows_latest s
  JOIN official_window_breakdowns b USING(snapshot_id)

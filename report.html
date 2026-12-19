@@ -1,0 +1,414 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; connect-src 'none'">
+<title>GPTtracker · 额度对账</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#172c39;--sub:#566d77;--line:#dbe5e7;--sea:#00796d;--paper:#f2f6f6;--dark:#132f3c}
+body{margin:0;background:var(--paper);color:var(--ink);font:14px/1.55 "Segoe UI","Microsoft YaHei",system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main,header>div{width:min(1240px,94%);margin:auto}
+header{background:var(--dark);color:#fff;padding:20px 0 58px}
+.row,nav,.brand,.legend,.filters,footer{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.row,nav,footer{justify-content:space-between}
+.brand{font-size:18px;font-weight:650;letter-spacing:.1px}
+.logo{display:inline-flex;height:26px;align-items:end;gap:3px;transform:skew(-13deg)}
+.logo i{display:block;width:6px;background:#64e2c7;border-radius:2px;height:16px}
+.logo i:nth-child(2){height:25px}.logo i:last-child{height:20px}
+header nav{border-bottom:1px solid #ffffff25;padding-bottom:18px}
+header small,header .sub{color:#bad0d9}
+h1,h2,h3,p{margin:0}h1{font-size:clamp(24px,3vw,34px);font-weight:650;letter-spacing:1px}
+h2{font-size:18px;font-weight:650}h3{font-size:14px;font-weight:650}
+small,.sub,footer{font-size:12px;color:var(--sub)}
+.hero{padding-top:22px}.hero p{margin-top:5px}.stamp{text-align:right}
+main{margin-top:-36px;padding-bottom:24px}
+.panel,.cards{background:white;border-radius:16px;border:1px solid var(--line);box-shadow:0 3px 8px #122e3804}
+.panel{padding:21px 24px;margin-top:16px;min-width:0}
+.cards{display:grid;grid-template-columns:repeat(4,1fr);padding:19px 0}
+.card{padding:0 22px;min-width:0}.card+.card{border-left:1px solid var(--line)}
+.value{font-size:27px;line-height:1.3;font-weight:650;margin:5px 0}
+.card .sub{display:block}
+.meter{height:5px;border-radius:5px;background:#eaf0f1;overflow:hidden;margin:10px 0}
+.meter i{display:block;height:100%;background:var(--sea)}
+button,select{font:inherit;font-size:13px;color:inherit;border:1px solid var(--line);background:white;padding:7px 12px;border-radius:8px;cursor:pointer}
+button:hover,select:hover{border-color:var(--sea)}button:focus-visible,select:focus-visible{outline:3px solid #46a991;outline-offset:2px}
+.segment{background:#e9f0f1;padding:3px;border-radius:10px;display:inline-flex}
+.segment button{border:none;background:transparent;color:var(--sub);font-weight:600}
+.segment button[aria-pressed=true]{background:var(--dark);color:white}
+.filters{gap:8px}.filters label{display:flex;align-items:center;gap:6px}
+.legend{gap:8px 18px;margin:16px 0 12px;font-size:12px}
+.swatch{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px}
+.plot{display:flex;height:236px;padding:0 0 0 44px;position:relative}
+.gridline{position:absolute;left:44px;right:0;height:1px;background:#e1eaeb;pointer-events:none}
+.gridline span{position:absolute;right:calc(100% + 8px);transform:translateY(-50%);font-size:11px;color:var(--sub)}
+#bars{display:flex;align-items:stretch;position:relative;width:100%;gap:2px}
+.bar{position:relative;flex:1;min-width:0;background:none;border:none;padding:0;border-radius:6px 6px 0 0}
+.bar:hover,.bar[aria-pressed=true]{background:#42868f12}
+.bar[aria-pressed=true]{box-shadow:inset 0 -3px var(--sea)}
+.stack{position:absolute;left:50%;bottom:0;transform:translateX(-50%);width:min(66%,52px);display:flex;flex-direction:column-reverse;border-radius:4px 4px 0 0;overflow:hidden}
+.bar .num{position:absolute;transform:translateX(-50%);left:50%;font-size:11px;white-space:nowrap;font-weight:600}
+.bar .date{position:absolute;top:calc(100% + 6px);left:50%;transform:translateX(-50%);color:var(--sub);font-size:11px;white-space:nowrap}
+.bar[aria-pressed=true] .date{color:var(--sea);font-weight:700}
+.footnote{margin-top:34px;border-top:1px solid var(--line);padding-top:12px}
+.chip{background:#e5f5f1;color:#05675a;border-radius:6px;padding:3px 8px;font-size:12px;display:inline-block;white-space:nowrap}
+.chip.display{background:#eff3f4;color:#475f6b}.chip.explore{background:#eaf0fd;color:#365a9e}.chip.review{background:#fdf0d9;color:#89560a}
+.split{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(0,1fr);gap:16px}
+.metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:18px 0 12px}
+.metrics strong{display:block;font-size:20px}
+.block{border-top:1px solid var(--line);margin-top:15px;padding-top:14px}
+.pair{display:flex;justify-content:space-between;gap:8px;margin-top:7px;font-size:13px;overflow-wrap:anywhere}
+.pair b{font-weight:600;text-align:right}
+.textnote{background:#f2f6f7;border-radius:8px;color:#46606a;font-size:12px;padding:10px 12px;margin-top:12px}
+.group{margin-top:12px}
+.comparison{display:grid;grid-template-columns:minmax(115px,1fr) 2fr 59px;align-items:center;gap:12px;margin-top:12px}
+.comparison .meter{height:11px}.comparison strong{text-align:right}
+#plot{overflow-x:auto;padding-bottom:28px}
+.footnote{margin-top:8px}
+.scroll{overflow:auto;margin-top:14px}
+#daily .scroll{max-height:360px}
+#daily th{position:sticky;top:0}
+#daily tbody tr,#models tbody tr{cursor:default}
+#daily td:nth-child(4),#models td:nth-child(5){color:var(--sea);font-weight:650}
+#daily .meter,#models .meter{margin:4px 0 0 auto;max-width:165px}
+table{width:100%;border-collapse:collapse;text-align:right;white-space:nowrap;font-size:13px}
+th,td{border-bottom:1px solid #e5edee;padding:10px 12px}
+th{font-weight:500;background:#f2f6f7;color:var(--sub);font-size:12px}
+th:first-child,td:first-child{text-align:left}
+td button{border:0;background:none;color:var(--sea);padding:2px 0;font-weight:600}
+tbody tr{cursor:pointer}tbody tr:hover,tr.selected{background:#ecf8f6}
+.empty{padding:36px;text-align:center;color:var(--sub)}
+#trace{width:100%;display:block;margin-top:12px}
+#trace text{font:11px "Segoe UI","Microsoft YaHei",sans-serif;fill:#526d76}
+summary{cursor:pointer;font-weight:600}
+details p{margin-top:8px;color:var(--sub);font-size:13px}
+footer{margin:18px 0}
+[hidden]{display:none!important}
+@media(max-width:860px){.split{grid-template-columns:1fr;gap:0}.cards{grid-template-columns:1fr 1fr;row-gap:20px}.card:nth-child(3){border:none}.stamp{text-align:left}.panel{padding:16px}.card{padding:0 14px}.value{font-size:23px}}
+@media(max-width:560px){.sub,small{font-size:11px}.filters{gap:4px}.panel{padding:14px 11px}.metrics strong{font-size:16px}.card{padding:0 10px}.bar .num{display:none}.plot{height:178px}.hero{gap:5px}.legend{gap:6px 12px}.metrics{gap:5px}button,select{padding:7px 8px}}
+@media print{body{background:white}header{color:var(--ink);background:white}header .sub,header small{color:var(--sub)}.panel,.cards{break-inside:avoid}*{print-color-adjust:exact}.scroll{overflow:visible}table{font-size:10px}td,th{padding:5px}}
+</style>
+</head>
+<body>
+<header><div>
+<nav><div class="brand"><span class="logo" aria-hidden="true"><i></i><i></i><i></i></span>GPTtracker</div><small id="generated"></small></nav>
+<div class="row hero"><div><h1>额度对账</h1><p class="sub" id="cutoff"></p></div><div class="stamp sub" id="freshness"></div></div>
+</div></header>
+<main>
+<section id="cards" class="cards" aria-label="最近账户观测和数据覆盖"></section>
+<section class="panel">
+<div class="row"><div><h2>额度用在了哪里</h2><p id="chartSub" class="sub"></p></div>
+<div class="filters"><div class="segment" id="period"><button data-m="300">5 小时</button><button data-m="10080">每周</button></div>
+<select id="dim" aria-label="拆分方式"><option value="surface">使用端</option><option value="model">模型</option><option value="turn_trigger">发起方式</option><option value="thread_source">会话来源</option></select>
+<select id="range" aria-label="窗口范围"><option value="12">最近 12 窗</option><option value="30" selected>最近 30 窗</option><option value="0">全部窗口</option></select></div></div>
+<div id="legend" class="legend"></div><div id="plot"></div><div class="row footnote" id="selection" aria-live="polite"></div>
+</section>
+<section class="panel" id="daily">
+<div class="row"><div><h2>每天每 1% 额度能用多少加权 Token</h2><p class="sub" id="dailySummary" aria-live="polite"></p></div>
+<select id="dailyQuality" aria-label="每日加权 Token 样本"><option value="">候选 + 探索</option><option value="review">另含采集中断窗口</option><option value="candidate">仅可比较候选</option></select></div>
+<div class="scroll"><table><thead><tr><th>日期 · 窗口起点</th><th>加权 Token</th><th>桌面端 5h 消耗</th><th>每 1% 获得的加权 Token</th><th>纳入 / 所选窗口</th></tr></thead><tbody id="dailyRows"></tbody></table></div>
+<p class="textnote">按所选 5 小时窗口的本地开始日归组，跨午夜整窗归入前一天。主表默认仅统计纯 GPT-6.3 Astra 且已结束、记账完整、能配对的窗口，避免混合模型比例干扰趋势；多模型与其他模型见下方分模型表。同日消耗可超过 100%，缺失显示 —。</p>
+<details><summary>如何计算和解读</summary><p>所有模型统一按基础权重折算：加权 Token = 未缓存输入 + 缓存输入 × 0.05 + 输出 × 5（不预先乘以任何推测的模型倍率）。输出包含推理，不叠加长上下文加价。每日效率 = 加权 Token 合计 ÷ 桌面端消耗百分点合计。条形越长，同样额度对应的工作量越多。</p>
+<p>桌面端分项可能包含其他设备。探索样本的采集覆盖有限，待复核窗口仅允许额外纳入因采集中断被标记的样本。数值变化不能单独证明套餐调整。</p></details>
+</section>
+<section class="panel" id="models">
+<div class="row"><div><h2>分模型工作量与效率对比（3B-1）</h2><p class="sub" id="modelSummary" aria-live="polite"></p></div></div>
+<div class="scroll"><table><thead><tr><th>模型</th><th>出现窗数（可算效率）</th><th>可算效率加权 Token</th><th>对应桌面扣点</th><th>每 1% 获得的加权 Token</th><th>备注</th></tr></thead><tbody id="modelRows"></tbody></table></div>
+<p class="textnote">所有模型均采用统一的 1 : 0.05 : 5 基础加权 Token，不预设模型倍率。纯单模型窗直接配对桌面端扣点；多模型混合窗仅在“纯桌面窗（网页/手机/未知均为 0）”中按官方模型明细拆算，绝不跨端硬拆。样本较少时仅作自然积累观察。</p>
+</section>
+<div class="split" id="details">
+<section class="panel" id="inspect"></section>
+<section class="panel" id="work"></section>
+</div>
+<section class="panel" id="compare">
+<div class="row"><div><h2>长上下文对照</h2><p class="sub">GPT-6.3 Astra · 每单位工作量消耗的桌面额度百分点</p></div>
+<div class="segment" id="weights"><button data-weight="fixed_work" aria-pressed="true">固定权重</button><button data-weight="api_usd" aria-pressed="false">API 加价</button></div></div>
+<div id="comparison" aria-live="polite"></div>
+</section>
+<section class="panel">
+<div class="row"><div><h2>窗口明细</h2><div id="flow" class="sub"></div></div>
+<select id="quality" aria-label="筛选窗口明细"><option value="">全部状态</option><option value="candidate">可比较候选</option><option value="explore">探索样本</option><option value="display">仅展示</option><option value="review">待复核</option></select></div>
+<div class="scroll"><table><thead><tr><th>窗口起点 · 本地</th><th>总用量</th><th>桌面端</th><th>本机增量</th><th>固定工作量</th><th>网页覆盖</th><th>状态</th><th>主要原因</th></tr></thead><tbody id="rows"></tbody></table></div>
+</section>
+<details class="panel"><summary>指标口径与限制</summary>
+<p>每根柱代表一个独立额度窗口，按起点排列，间距不代表时长。柱高为占该窗口限额的百分点。不同维度分别描述同一用量，不能相加；未分解差额和官方 Unknown 分开显示。5 小时与周额度分别核算。</p>
+<p>本机记录按 UTC 起点计入、终点排除，未结束的窗口最多对齐到官方数据截至时间。窗口按长度和起点选取最新修订。采集器快照为账户剩余量的最近观测，不保证实时。网页覆盖为有效心跳覆盖时长占比，不能排除手机、后台任务或漏检。</p>
+<p>固定工作量仅对 GPT-6.3 Astra 计算，每百万未缓存输入、缓存输入、输出按 8、0.4、40 加权。API 等效成本保留现有长上下文规则。输出已含推理。桌面项为代理指标，不能证明全由本机产生。零与缺失分开，未取得的值以 — 表示。</p>
+<p>重叠、重置冲突、来源异常或采集中断优先待复核；缺少必要数据时仅展示；证据不足时用于探索。可比较候选仍需同模型、推理档、速度和覆盖条件复核。没有单次任务归因或套餐变化判定。</p>
+</details>
+<footer><span id="version"></span><span>本地私有报告 · 含活动时间，请勿直接公开</span></footer>
+</main>
+<script type="application/json" id="data"><!--REPORT_DATA--></script>
+<script>
+'use strict';
+const $=id=>document.getElementById(id),data=JSON.parse($('data').textContent);
+const esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+const num=(n,d=0)=>n==null?'—':n.toLocaleString('zh-CN',{maximumFractionDigits:d});
+const pct=(n,d=1)=>n==null?'—':num(n,d)+'%';
+const pp=(n,d=2)=>n==null?'—':num(n,d)+' pp';
+const pad=n=>String(n).padStart(2,'0');
+function time(t,clock=true){
+ if(t==null)return '—';
+ const d=new Date(t);
+ return pad(d.getMonth()+1)+'/'+pad(d.getDate())+(clock?' '+pad(d.getHours())+':'+pad(d.getMinutes()):'');
+}
+const when=t=>t==null?'—':new Date(t).getFullYear()+'/'+time(t);
+const span=r=>time(r.starts_at)+' – '+time(r.ends_at);
+const buckets={candidate:'可比较候选',explore:'探索样本',display:'仅展示',review:'待复核'};
+const names={desktop_app:'桌面应用',work_web:'网页 Work',work_mobile:'手机 Work',web:'网页',mobile:'手机',work_desktop:'桌面 Work',unknown:'未知来源',composer:'用户消息',user:'用户',gap:'未分解差额'};
+const states={present:'有明细',missing:'缺失',empty:'空分组',invalid:'格式异常'};
+const palette=['#147c75','#5983ce','#e69a50','#916abc','#499eaf','#bc668c','#98ad51','#597579'];
+let period=300,selected=null,items=[],colors={};
+const dim=()=>$('dim').value;
+const chip=r=>`<span class="chip ${r.bucket}">${buckets[r.bucket]}</span>`;
+const pair=(a,b)=>`<div class="pair"><span>${esc(a)}</span><b>${esc(b)}</b></div>`;
+const lab=k=>Object.hasOwn(names,k)?names[k]:k;
+const meter=(p,color)=>`<div class="meter"><i style="width:${Math.max(0,Math.min(100,p))}%;background:${color}"></i></div>`;
+const card=(l,v,n)=>`<div class="card"><div class="sub">${l}</div><div class="value">${v}</div><span class="sub">${n}</span></div>`;
+function balance(m){
+ const s=data.rpc[m],left=s?100-s.used:null;
+ return card((m===300?'5 小时':'本周')+' · 最近剩余',pct(left),
+ s?meter(left,m===300?'#147c75':'#5983ce')+'观测 '+time(s.at)+'<br>重置 '+time(s.reset==null?null:s.reset*1000):'暂无账户采样');
+}
+$('generated').textContent='离线快照  /  '+when(data.generated)+'  ·  '+Intl.DateTimeFormat().resolvedOptions().timeZone;
+$('cutoff').textContent='官方历史截至 '+when(data.cutoff)+'  ·  最近入库 '+when(data.synced);
+$('freshness').textContent='本机最近 Token 增量  '+when(data.local);
+$('version').textContent='GPTtracker / 分析规则 '+data.rules+' · 100 基点 = 1 个百分点（pp）';
+function groups(x){
+ const r=x.row,parts=x.breakdown[dim()].map(([k,v])=>[k,v/100]);
+ const gap=r[dim()+'_gap_bp'];
+ if(gap>0.01)parts.push(['gap',gap/100]);
+ return parts.sort((a,b)=>a[0].localeCompare(b[0]));
+}
+// One uncached input token is the reference unit (1 : 0.05 : 5 across all models; no assumed model multiplier).
+const weighted=r=>r.weighted_tokens!=null?r.weighted_tokens:r.fixed_work==null?null:r.fixed_work*125000;
+const tokens=n=>n==null?'—':n>=10000?num(n/10000,2)+' 万':num(n,2);
+const baseEligible=(r,mode)=>{
+ if(!r.closed||r.accounting_complete!==1||r.used_basis_points==null||r.desktop_pp==null||
+    r.overlap_review||r.reset_review||r.surface_state!=='present'||Math.abs(r.surface_gap_bp)>0.01)return false;
+ return r.bucket==='candidate'||(mode!=='candidate'&&r.bucket==='explore')||
+  (mode==='review'&&r.bucket==='review'&&r.breaks>0);
+};
+function dailyTotals(rows,mode){
+ const days=new Map();
+ for(const r of rows){
+  const t=new Date(r.starts_at);
+  const date=t.getFullYear()+'/'+time(r.starts_at,false)+' 周'+'日一二三四五六'[t.getDay()];
+  if(!days.has(date))days.set(date,{date,count:0,used:0,work:0,points:0,review:0});
+  const d=days.get(date);
+  d.count++;
+  if(!baseEligible(r,mode)||!(r.fixed_work>0))continue;
+  d.used++;d.work+=r.fixed_work*125000;d.points+=r.desktop_pp;
+  if(r.bucket==='review')d.review++;
+ }
+ return Array.from(days.values(),d=>({...d,rate:d.points>0?d.work/d.points:null})).reverse();
+}
+function modelStats(winItems,mode){
+ const map=new Map();
+ const ensure=m=>{if(!map.has(m))map.set(m,{model:m,seen:0,pure:0,split:0,eligible:0,work:0,points:0,totalWork:0});return map.get(m)};
+ for(const x of winItems){
+  const r=x.row,mw=x.model_work||[];
+  for(const [m,w] of mw){
+   const e=ensure(m);
+   e.seen++;
+   if(w!=null)e.totalWork+=w;
+  }
+  if(!baseEligible(r,mode))continue;
+  if(r.model_mix==='pure'&&r.primary_model&&r.weighted_tokens>0&&r.desktop_pp>0){
+   const e=ensure(r.primary_model);
+   e.pure++;e.eligible++;e.work+=r.weighted_tokens;e.points+=r.desktop_pp;
+  }else if(r.model_mix==='mixed'&&r.pure_desktop&&r.model_state==='present'&&Math.abs(r.model_gap_bp??0)<=0.01){
+   const off=new Map(x.breakdown?.model||[]);
+   for(const [m,w] of mw){
+    const bp=off.get(m);
+    if(w>0&&bp>0){
+     const e=ensure(m);
+     e.split++;e.eligible++;e.work+=w;e.points+=bp/100;
+    }
+   }
+  }
+ }
+ return Array.from(map.values(),e=>({...e,rate:e.points>0?e.work/e.points:null}))
+  .sort((a,b)=>b.eligible-a.eligible||b.totalWork-a.totalWork||a.model.localeCompare(b.model));
+}
+function modelsPanel(){
+ $('models').hidden=period!==300;
+ if(period!==300)return;
+ const list=modelStats(items,$('dailyQuality').value);
+ const mixed=items.filter(x=>x.row.model_mix==='mixed').length;
+ const peak=Math.max(1,...list.map(m=>m.rate||0));
+ $('modelSummary').textContent=list.length
+  ?`当前范围 · 已观测 ${list.length} 个模型 · 含 ${mixed} 个多模型混合窗`
+  :'当前范围暂无本机模型记录';
+ $('modelRows').innerHTML=list.map(m=>{
+  const note=!m.eligible?'暂无可算效率窗'
+   :[m.pure?'纯单模型 '+m.pure:'',m.split?'纯桌面拆算 '+m.split:'',m.eligible<3?'样本较少':''].filter(Boolean).join(' · ');
+  return `<tr><td>${esc(m.model)}</td><td>${m.seen}（${m.eligible}）</td><td>${tokens(m.eligible?m.work:null)}</td><td>${pct(m.eligible?m.points:null,4)}</td><td>${tokens(m.rate)}${m.rate==null?'':meter(100*m.rate/peak,palette[0])}</td><td>${esc(note)}</td></tr>`;
+ }).join('')||'<tr><td colspan="6">暂无模型记录</td></tr>';
+}
+function daily(){
+ $('daily').hidden=period!==300;
+ if(period!==300){modelsPanel();return}
+ const mode=$('dailyQuality').value;
+ const rows=items.map(x=>x.row);
+ const days=dailyTotals(rows,mode);
+ const other=rows.filter(r=>r.events>0&&!(r.model_mix==='pure'&&r.primary_model==='gpt-6.3-astra')).length;
+ const sum=k=>days.reduce((n,d)=>n+d[k],0);
+ const peak=Math.max(1,...days.map(d=>d.rate));
+ $('dailySummary').textContent='当前范围（纯 6.3 Astra）· 纳入 '+sum('used')+' / '+items.length+' 窗 · 每 1% 整体获得 '+tokens(sum('points')>0?sum('work')/sum('points'):null)+' Token'+(other?' · 另有 '+other+' 个其他或混合模型窗见下表':'');
+ $('dailyRows').innerHTML=days.map(d=>`<tr><td>${d.date}</td><td>${tokens(d.used?d.work:null)}</td><td>${pct(d.used?d.points:null,4)}</td><td>${tokens(d.rate)}${d.rate==null?'':meter(100*d.rate/peak,palette[0])}</td><td>${d.used} / ${d.count}${d.review?' · 待复核 '+d.review:''}</td></tr>`).join('')||'<tr><td colspan="5">暂无 5 小时窗口</td></tr>';
+ modelsPanel();
+}
+$('dailyQuality').onchange=daily;
+let weight='fixed_work';
+function compare(){
+ $('compare').hidden=period!==300;
+ if(period!==300)return;
+ const rows=items.map(x=>x.row).filter(r=>r.closed&&r.accounting_complete===1&&r.used_basis_points!=null&&
+  r.desktop_pp!=null&&r.fixed_work>0&&r.api_usd>0&&!r.overlap_review&&!r.reset_review);
+ const groups=[false,true].map(long=>{
+  const subset=rows.filter(r=>!!r.long_events===long);
+  const sum=k=>subset.reduce((n,r)=>n+r[k],0);
+  return {count:subset.length,value:subset.length?sum('desktop_pp')/sum(weight):null};
+ });
+ const max=Math.max(6,...groups.map(g=>g.value));
+ $('comparison').innerHTML=groups.map((g,i)=>`<div class="comparison"><span>${i?'含':'无'}长上下文 · ${g.count} 窗</span>${meter(100*g.value/max,palette[i])}<strong>${num(g.value,3)}</strong></div>`).join('')+
+  `<div class="textnote">当前范围 · 总桌面扣点 ÷ 总工作量。单条输入超过 272,000 即归为含长上下文。仅纳入已结束、记账完整、双口径可算、有桌面分项且无重叠及重置冲突的窗口。含 ${rows.filter(r=>r.bucket==='review').length} 个待复核窗口，仅作探索。</div>`;
+}
+function render(){
+ const all=data.windows.filter(x=>x.row.window_minutes===period);
+ const n=Number($('range').value);
+ items=all.slice(-n);
+ daily();
+ compare();
+ if(!items.some(x=>x.row.snapshot_id===selected)){
+  const choice=items.slice().reverse().find(x=>x.row.closed&&x.row.desktop_pp!=null&&x.row.events)||items.at(-1);
+  selected=choice?.row.snapshot_id??null;
+ }
+ for(const el of $('period').children)el.setAttribute('aria-pressed',String(+el.dataset.m===period));
+ const complete=all.filter(x=>x.row.closed&&x.row.accounting_complete===1&&x.row.used_basis_points!=null);
+ const matched=complete.filter(x=>x.row.desktop_pp!=null&&x.row.events);
+ const label=period===300?'5 小时':'周';
+ $('cards').innerHTML=balance(300)+balance(10080)+card(label+' · 已结束且记账完整',complete.length+' <small>/ '+all.length+' 窗</small>',
+  '官方近似值 '+all.filter(x=>x.row.approximate===1).length+' 窗<br>覆盖未确认 '+all.filter(x=>x.row.coverage_complete!==1).length+' 窗')+
+  card(label+' · 桌面与本机可对照',matched.length+' <small>窗</small>','含同窗本机 Token 增量<br>可比较候选 '+all.filter(x=>x.row.bucket==='candidate').length+' 窗');
+ $('chartSub').textContent=items.length?when(items[0].row.starts_at)+' 至 '+time(items.at(-1).row.ends_at)+' · '+items.length+' 窗 · 点击柱形查看明细':'尚未取得此类官方窗口';
+ $('details').hidden=!items.length;
+ $('legend').innerHTML='';$('selection').innerHTML='';
+ if(!items.length){
+  $('plot').innerHTML='<div class="empty">请确认扩展已连接并开启历史同步，打开或刷新 Usage → Analytics 后重新生成报告。</div>';
+  table();return;
+ }
+ const keys=[...new Set(items.flatMap(x=>groups(x).map(p=>p[0])))];
+ colors=Object.fromEntries(keys.map((k,i)=>[k,palette[i%palette.length]]));
+ if(dim()==='surface')Object.assign(colors,{desktop_app:palette[0],work_web:palette[1],work_mobile:palette[2]});
+ Object.assign(colors,{unknown:'#94a3af',gap:'repeating-linear-gradient(135deg,#dee5e9 0 3px,#bfcdd2 3px 5px)'});
+ $('legend').innerHTML=keys.map(k=>`<span><i class="swatch" style="background:${colors[k]}"></i>${esc(lab(k))}</span>`).join('');
+ const max=Math.max(100,...items.map(x=>Math.max(x.row.used_percent||0,groups(x).reduce((s,p)=>s+p[1],0))));
+ const ceiling=Math.ceil(max/20)*20;
+ const step=Math.ceil(items.length/Math.max(2,Math.floor(($('plot').clientWidth-44)/60)));
+ const grid=Array.from({length:5},(_,i)=>`<div class="gridline" style="bottom:${i*22}%"><span>${num(i*ceiling/4,1)}%</span></div>`).join('');
+ const showNumbers=($('plot').clientWidth-44)/items.length>=44;
+ $('plot').innerHTML=`<div class="plot" style="min-width:${44+items.length*20}px">${grid}<div id="bars">${items.map(({row:r},i)=>{
+  const parts=groups(items[i]),v=r.used_percent,h=Math.max(v??0,parts.reduce((a,p)=>a+p[1],0));
+  const info=span(r)+' · '+pct(v,3)+' · '+parts.map(([k,x])=>lab(k)+' '+pp(x)).join(' / ');
+  const bars=parts.length?parts.map(([k,x])=>`<i style="height:${h?x/h*100:0}%;background:${colors[k]}"></i>`).join(''):'<i style="height:100%;background:repeating-linear-gradient(135deg,#dce4e7 0 3px,#bdcbd0 3px 5px)"></i>';
+  return `<button class="bar" data-id="${r.snapshot_id}" title="${esc(info)}" aria-label="${esc(info)}"><span class="stack" style="height:${v==null?0:h/ceiling*88}%">${bars}</span><span class="num" style="bottom:calc(${v==null?0:h/ceiling*88}% + 3px)">${showNumbers||v==null?pct(v):''}</span><span class="date">${i%step?'':time(r.starts_at,false)}</span></button>`
+ }).join('')}</div></div>`;
+ choose(selected);
+}
+function table(){
+ const filter=$('quality').value;
+ $('flow').textContent=Object.entries(buckets).map(([key,title])=>title+' '+items.filter(x=>x.row.bucket===key).length).join('  /  ');
+ $('rows').innerHTML=items.slice().reverse().filter(({row:r})=>!filter||r.bucket===filter).map(({row:r})=>
+  `<tr data-id="${r.snapshot_id}" class="${r.snapshot_id===selected?'selected':''}"><td><button>${when(r.starts_at)}</button></td><td>${pct(r.used_percent,3)}</td><td>${pp(r.desktop_pp)}</td><td>${num(r.events)}</td><td>${num(r.fixed_work,3)}</td><td>${r.web_coverage==null?'—':pct(100*r.web_coverage)}</td><td>${chip(r)}</td><td>${r.primary_reason}</td></tr>`).join('')||'<tr><td colspan="8" class="empty">此筛选下没有窗口</td></tr>';
+}
+function trace(x){
+ const r=x.row,a=r.starts_at,end=r.ends_at;
+ const width=Math.max(250,$('inspect').clientWidth-40),left=71,w=width-left-11;
+ const px=t=>left+(t-a)/(end-a)*w;
+ const max=Math.max(1,...x.bins.map(b=>b[0]||0));
+ const text=(x,y,v,align='start')=>`<text x="${x}" y="${y}" text-anchor="${align}">${esc(v)}</text>`;
+ const rect=(x,y,s,h,c,label='')=>`<rect x="${x}" y="${y}" width="${s}" height="${h}" fill="${c}"><title>${esc(label)}</title></rect>`;
+ const markers={web_active:'#147c75',web_idle:'#cbe4de',unknown:'#a4afb8'};
+ let svg=text(0,25,'账户已用')+text(0,91,'Token')+text(0,141,'网页活动');
+ for(const [y,h] of [[5,54],[69,51],[131,14]])svg+=rect(left,y,w,h,'#f0f4f6');
+ if(!x.rpc.length)svg+=text(left+8,36,'无 RPC 采样');
+ if(!r.events)svg+=text(left+8,99,'无本机增量');
+ const y=v=>59-Math.min(100,Math.max(0,v))*0.54;
+ for(const [i,[at,value,reset]] of x.rpc.entries()){
+  const [next,nextV,nextReset]=x.rpc[i+1]||[];
+  if(next-at<=2100000&&reset===nextReset&&value<=nextV&&!x.interruptions.some(t=>t>at&&t<=next))
+   svg+=`<path d="M${px(at)} ${y(value)} H${px(next)} V${y(nextV)}" stroke="#147c75" stroke-width="1.7" fill="none"/>`;
+  svg+=`<circle cx="${px(at)}" cy="${y(value)}" r="2.2" fill="#147c75"><title>${time(at)} · ${pct(value,2)} · 重置 ${time(reset==null?null:reset*1000)}</title></circle>`;
+ }
+ x.bins.forEach(([n,s],i)=>{
+  const pos=left+w*i/60,t=time(a+i*(end-a)/60);
+  if(n!=null)svg+=rect(pos,120-n/max*50,Math.max(1,w/60-1),n/max*50,'#5983ce',t+' · '+num(n)+' Tokens');
+  if(s)svg+=rect(pos,131,w/60,14,markers[s],t+' · '+s);
+ });
+ for(const t of x.interruptions)svg+=`<path d="M${px(t)} 5 V145" stroke="#bb741d" stroke-dasharray="3 3"/>`;
+ if(r.analyzed_until<end)svg+=rect(px(r.analyzed_until),5,px(end)-px(r.analyzed_until),140,'#e3e9ed','官方数据尚未覆盖');
+ svg+=text(left,166,time(a))+text(width-10,166,time(end),'end');
+ return `<svg id="trace" width="100%" height="173" role="img" aria-label="账户 RPC 已用百分比、本机输入加输出及网页活动时间线">${svg}</svg>`;
+}
+function choose(id){
+ selected=id;
+ const x=items.find(o=>o.row.snapshot_id===id);
+ if(!x)return;
+ const r=x.row;
+ for(const el of $('bars').children)el.setAttribute('aria-pressed',String(+el.dataset.id===id));
+ $('selection').innerHTML=`<b>${span(r)}</b><div>合计 <strong>${pct(r.used_percent,4)}</strong> · ${r.closed?'窗口已结束':'统计未截止'}　${chip(r)}</div>`;
+ const gap=r[dim()+'_gap_bp'];
+ const detail=x.breakdown[dim()].map(([k,v])=>pair(lab(k),pp(v/100,4))+meter(v/100,colors[k])).join('');
+ $('inspect').innerHTML=`<div class="row"><h2>窗口复核</h2><small>${r.revisions} 个版本 · 官方截至 ${time(r.data_as_of)}</small></div>
+ <div class="metrics"><div><small>官方总用量</small><strong>${pct(r.used_percent,3)}</strong></div><div><small>桌面端扣点</small><strong>${pp(r.desktop_pp,3)}</strong></div><div><small>网页心跳覆盖</small><strong>${r.web_coverage==null?'—':pct(r.web_coverage*100,1)}</strong></div></div>
+ ${trace(x)}
+ <div class="legend"><span><i class="swatch" style="background:#147c75"></i>观察到活动</span><span><i class="swatch" style="background:#cbe4de"></i>未见生成</span><span><i class="swatch" style="background:#a4afb8"></i>未知</span><span>橙色虚线 · 中断</span></div>
+ <div class="sub">账户刻度 0–100% · ${r.rpc_count} 次 RPC · 每格 ${num((r.ends_at-r.starts_at)/3600000,2)} 分钟 · 本机峰值 ${num(Math.max(...x.bins.map(b=>b[0]||0))||null)} Token</div>
+ <div class="block"><div class="row"><h3>${esc($('dim').selectedOptions[0].text)}明细</h3><small>${states[r[dim()+'_state']]}</small></div>
+ ${detail||'<p class="sub">该维度没有可用明细</p>'}
+ ${gap!=null&&Math.abs(gap)>0.01?pair('总量减分项合计',pp(gap/100,4)):''}</div>`;
+ const flag=n=>n===1?'是':n===0?'否':'未知';
+ const mixLabels={pure:'纯单模型',mixed:'多模型混合',unknown:'模型未知',none:'无本机增量'};
+ const mwHtml=(x.model_work||[]).length>1?'<div class="block"><h3>本机分模型加权 Token</h3>'+x.model_work.map(([m,w,c])=>pair(m+'（'+c+' 条）',tokens(w))).join('')+'</div>':'';
+ $('work').innerHTML=`<div class="row"><h2>本机工作量</h2><small>${r.events} 条增量</small></div>
+ ${pair('本机模型',r.models||'—')}${pair('模型构成',(mixLabels[r.model_mix]||'—')+(r.model_mix==='mixed'&&r.primary_model_share!=null?' · 主模型 '+pct(100*r.primary_model_share):''))}
+ ${pair('推理档 / 速度',(r.efforts||'—')+' / '+(r.speeds||'—'))}
+ ${pair('输入（含缓存）',num(r.input))}${pair('其中缓存',num(r.cached))}${pair('输出（含推理）',num(r.output))}${pair('其中推理',num(r.reasoning))}
+ ${pair('长上下文工作量占比',r.long_share==null?'—':pct(100*r.long_share))}
+ ${pair('加权 Token · 统一基础权重',tokens(weighted(r)))}
+ ${pair('每 1% 桌面额度获得的加权 Token',r.model_mix==='mixed'?'多模型混合见上表':tokens(r.desktop_pp>0&&weighted(r)!=null?weighted(r)/r.desktop_pp:null))}
+ ${mwHtml}
+ <div class="block"><h3>两种工作量口径（纯 6.3 Astra 对照）</h3>
+ ${pair('固定权重 · 不加价',num(r.fixed_work,4))}${pair('API 等效成本',r.api_usd==null?'—':'$'+num(r.api_usd,4))}
+ ${pair('桌面扣点 / 固定工作量',pp(r.fixed_pp_per_unit,3))}${pair('桌面扣点 / API 等效美元',pp(r.api_pp_per_usd,3))}
+ <div class="sub">${esc(r.price_version||'无可用定价')} · 边界附近 ${num(r.edge_events)} 条</div></div>
+ <div class="block"><div class="row"><h3>数据质量</h3>${chip(r)}</div>
+ ${pair('本窗记账完整 / 官方近似',flag(r.accounting_complete)+' / '+flag(r.approximate))}
+ ${r.collection_gaps?pair('采集缺口',r.collection_gaps):''}
+ ${r.metadata_notes?pair('元字段限制',r.metadata_notes):''}
+ <div class="textnote">${esc(r.reasons||r.primary_reason)}</div></div>`;
+ table();
+}
+$('period').onclick=e=>{if(e.target.dataset.m){period=Number(e.target.dataset.m);$('quality').value='';render()}};
+$('weights').onclick=e=>{
+ if(!e.target.dataset.weight)return;
+ weight=e.target.dataset.weight;
+ for(const b of $('weights').children)b.setAttribute('aria-pressed',String(b.dataset.weight===weight));
+ compare();
+};
+$('range').onchange=render;$('dim').onchange=render;$('quality').onchange=table;
+for(const id of ['plot','rows'])$(id).onclick=e=>{
+ const el=e.target.closest('[data-id]');
+ if(!el)return;
+ choose(+el.dataset.id);
+ if(id==='rows')$('details').scrollIntoView({block:'start'});
+};
+let timer;
+window.addEventListener('resize',()=>{clearTimeout(timer);timer=setTimeout(render,120)});
+render();
+</script>
+</body>
+</html>

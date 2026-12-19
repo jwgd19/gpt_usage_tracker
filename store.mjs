@@ -201,6 +201,22 @@ export function createWebClassifier(events,healthEvents=[],timeoutMs=HEARTBEAT_T
   return idx>=0?arr[idx]:null;
  };
  return {
+  // Heartbeat coverage is independent of observed generation. A live beat
+  // covers at most timeoutMs, never through a known discontinuity.
+  coverage(start,end){
+   const spans=[];
+   for(let i=Math.max(0,upperBound(liveBeats,start,b=>b.t)-1);i<liveBeats.length;i++){
+    const t=liveBeats[i].t;
+    if(t>=end)break;
+    if(lastAtOrBefore(discontinuities,t)===t)continue;
+    const a=Math.max(start,t),b=Math.min(end,t+timeoutMs,discontinuities[upperBound(discontinuities,t)]??Infinity);
+    if(b<=a)continue;
+    const prev=spans.at(-1);
+    if(prev&&prev[1]>=a)prev[1]=Math.max(prev[1],b);
+    else spans.push([a,b]);
+   }
+   return spans;
+  },
   classify(startAt,endAt){
    if(!Number.isFinite(startAt)||!Number.isFinite(endAt)||endAt<=startAt)return null;
    if(hasInRange(activityTimes,startAt,endAt))return 'web_active';

@@ -1136,4 +1136,254 @@ test('future model slugs accepted, stale same-cutoff replay does not revert late
  }
 });
 
+import {analyzeDatabase} from './analysis.mjs';
+import {generateReport,reportCsv} from './report.mjs';
+
+function reportFixture(name){
+ const folder=path.resolve(dir,name);
+ fs.mkdirSync(folder);
+ const file=path.join(folder,'tracker.sqlite');
+ const d=open(file);
+ const addUsage=(at,input=100,cached=80,model='gpt-6.3-astra',quality='delta')=>{
+  d.prepare(`INSERT INTO usage(at,session,position,model,effort,speed,input,cached,output,reasoning,quality)
+   VALUES(?,'NEVER_EXPORT_SESSION',? ,?,'medium','standard',?,?,10,4,?)`).run(at,at,model,input,cached,quality);
+ };
+ return {folder,file,d,addUsage};
+}
+
+test('report uses a read-only snapshot, latest revisions and half-open UTC windows',()=>{
+ const {folder,file,d,addUsage}=reportFixture('report-case');
+ try{
+  const h=exampleHistory(),p=h.periods[0],a=p.starts_at;
+  recordHistory(d,h);
+  h.observed_at+=100;
+  p.used_basis_points=200;
+  p.breakdowns.surface.rows[0].basis_points=200;
+  recordHistory(d,h);
+  const week=structuredClone(h);
+  week.periods[0].window_minutes=10080;
+  week.periods[0].starts_at=hTime-7*dayMs;
+  recordHistory(d,week);
+  addUsage(a-1);addUsage(a);addUsage(a+60000,300000,299000);addUsage(hTime);
+  sample(d,'rpc',{at:a+1,plan:'plus',windows:[[300,10,hTime/1000],[10080,42,hTime/1000]]});
+  const before=d.prepare('pragma data_version').get().data_version;
+  const report=analyzeDatabase(file);
+  assert.equal(report.windows.length,2);
+  const five=report.windows.find(x=>x.row.window_minutes===300);
+  const r=five.row;
+  assert.equal(r.revisions,2);
+  assert.equal(r.desktop_pp,2);
+  assert.equal(r.surface_gap_bp,0);
+  assert.equal(r.turn_trigger_gap_bp,null);
+  assert.equal(r.events,2);
+  assert.equal(r.input,300100);assert.equal(r.uncached,1020);
+  assert.equal(r.output,20);assert.equal(r.reasoning,8);
+  assert.equal(r.long_events,1);
+  assert.ok(Math.abs(r.fixed_work-(1020*8+299080*0.4+20*40)/1e6)<1e-8);
+  assert.ok(r.api_usd>r.fixed_work);
+  assert.equal(r.edge_events,2);
+  assert.ok(r.inner_work<r.fixed_work&&r.fixed_work<r.outer_work);
+  assert.equal(r.web_coverage,0);
+  assert.equal(r.reset_review,0);
+  assert.equal(five.bins.reduce((n,v)=>n+v[0],0),r.input+r.output);
+  assert.equal(report.windows.find(x=>x.row.window_minutes===10080).row.events,3);
+  assert.equal(reportCsv(report,300).trim().split('\r\n').length,2);
+  const html=fs.readFileSync(generateReport(folder),'utf8');
+  assert.ok(!html.includes('NEVER_EXPORT_SESSION'));
+  assert.ok(!html.includes('<!--REPORT_DATA-->'));
+  assert.equal(d.prepare('pragma data_version').get().data_version,before);
+ }finally{d.close()}
+});
+
+test('report preserves missing vs zero, mixed models, open cutoff, interruption and heartbeat coverage',()=>{
+ const {d,file,addUsage}=reportFixture('partial');
+ try{
+  const h=exampleHistory(),p=h.periods[0],a=p.starts_at;
+  h.data_as_of=a+120000;
+  p.used_basis_points=0;p.breakdowns.surface.rows[0].basis_points=0;
+  recordHistory(d,h);
+  addUsage(a+10000);
+  addUsage(h.data_as_of);
+  recordWebEvent(d,{kind:'heartbeat',event_id:'report_beat',generating:false},a);
+  recordWebEvent(d,{kind:'gen_start',event_id:'report_start',tab_key:'tab1',run_id:'run1'},a+10000);
+  d.prepare("INSERT INTO health VALUES(?,'clock_gap')").run(a+60000);
+  const r=analyzeDatabase(file).windows[0].row;
+  assert.equal(r.events,1);assert.equal(r.closed,false);
+  assert.equal(r.fixed_pp_per_unit,0);assert.equal(r.web_coverage,0.5);
+  assert.equal(r.web_status,'web_active');assert.equal(r.bucket,'review');
+  h.observed_at+=200;
+  p.used_basis_points=null;p.breakdowns.surface={state:'missing',rows:[]};
+  recordHistory(d,h);
+  addUsage(a+30000,20,null,'other','aggregate');
+  const m=analyzeDatabase(file).windows[0].row;
+  for(const k of ['fixed_work','api_usd','desktop_pp','used_percent','cached','fixed_pp_per_unit'])assert.equal(m[k],null,k);
+  assert.equal(m.unpriced,1);
+  assert.equal(m.aggregate,1);
+ }finally{d.close()}
+});
+
+test('report CLI respects custom profile and handles absent, old and empty data without migrating',()=>{
+ const {folder,file,d}=reportFixture('blank');
+ d.close();
+ assert.throws(()=>analyzeDatabase(file+'-missing'));
+ assert.equal(fs.existsSync(file+'-missing'),false);
+ const html=generateReport(folder);
+ const src=fs.readFileSync(html,'utf8');
+ const js=src.split('<script>')[1].split('</script>')[0];
+ new vm.Script(js);
+ assert.ok(src.includes('"windows":[]'));
+ const old=new DatabaseSync(file);old.exec('PRAGMA user_version=2');old.close();
+ assert.throws(()=>generateReport(folder),/v3/);
+ const check=new DatabaseSync(file,{readOnly:true});
+ assert.equal(check.prepare('PRAGMA user_version').get().user_version,2);check.close();
+ const root=folder;
+ for(const name of ['report.mjs','analysis.mjs','report.html','store.mjs','profiles.mjs','official.mjs','package.json'])
+  fs.copyFileSync(new URL(name,import.meta.url),path.join(root,name));
+ fs.mkdirSync(path.join(root,'extension'));
+ fs.copyFileSync(new URL('extension/history-schema.mjs',import.meta.url),path.join(root,'extension/history-schema.mjs'));
+ const home=path.resolve(dir,'synthetic-report-home');
+ const selected=storage(root,root,home).folder;
+ fs.mkdirSync(selected,{recursive:true});open(path.join(selected,'tracker.sqlite')).close();
+ const run=spawnSync(process.execPath,['report.mjs'],{cwd:root,encoding:'utf8',env:{...process.env,CODEX_HOME:home}});
+ assert.equal(run.status,0,run.stderr);
+ assert.ok(run.stdout.trim().startsWith(path.join(selected,'exports')+path.sep));
+ assert.ok(fs.existsSync(run.stdout.trim()));
+});
+
+test('offline dashboard switches windows, dimensions, filters and workload assumptions',()=>{
+ const {folder,d,addUsage}=reportFixture('ui');
+ try{
+  const h=exampleHistory();
+  recordHistory(d,h);
+  addUsage(hTime-30000,300000,200000);
+  h.periods[0].window_minutes=10080;
+  h.periods[0].starts_at=hTime-7*dayMs;
+  recordHistory(d,h);
+  const html=fs.readFileSync(generateReport(folder),'utf8');
+  const elements=Object.fromEntries([...html.matchAll(/ id="([a-zA-Z]+)"/g)].map(m=>[m[1],{children:[],clientWidth:700}]));
+  elements.data.textContent=html.split('id="data">')[1].split('</script>')[0];
+  elements.dim.value='surface';elements.dim.selectedOptions=[{text:'使用端'}];
+  elements.range.value='30';
+  const context={window:{addEventListener(){}},document:{getElementById:id=>elements[id]}};
+  vm.runInNewContext(html.split('<script>')[1].split('</script>')[0],context);
+  assert.match(elements.selection.innerHTML,/1.9472%/);
+  assert.match(elements.work.innerHTML,/gpt-6.3-astra/);
+  assert.match(elements.work.innerHTML,/加权 Token/);
+  const row={starts_at:new Date(2026,11,19,23).getTime(),closed:true,accounting_complete:1,
+   surface_state:'present',used_basis_points:3000,desktop_pp:15,fixed_work:80,bucket:'explore'};
+  const batch=[{...row,starts_at:new Date(2026,11,19,8).getTime(),desktop_pp:5,fixed_work:16},
+   row,{...row,desktop_pp:null},{...row,closed:false},{...row,fixed_work:null},
+   {...row,bucket:'review',breaks:1},{...row,bucket:'review',breaks:1,overlap_review:1}];
+  const [day]=context.dailyTotals(batch,'');
+  assert.match(day.date,/12\/19 周六/);
+  assert.equal(day.used,2);
+  assert.equal(day.work,12000000);
+  assert.equal(day.rate,600000);
+  assert.equal(context.dailyTotals(batch,'review')[0].used,3);
+  assert.equal(context.dailyTotals(batch,'candidate')[0].rate,null);
+  assert.equal(context.dailyTotals([{...row,desktop_pp:0}],'')[0].rate,null);
+  assert.equal(context.dailyTotals([row,{...row,starts_at:row.starts_at+5*3600000}],'').length,2);
+  const fixed=elements.comparison.innerHTML;
+  elements.weights.onclick({target:{dataset:{weight:'api_usd'}}});
+  assert.notEqual(elements.comparison.innerHTML,fixed);
+  elements.dim.value='model';elements.dim.onchange();
+  assert.match(elements.legend.innerHTML,/gpt-6.3-astra/);
+  elements.quality.value='candidate';elements.quality.onchange();
+  assert.match(elements.rows.innerHTML,/没有窗口/);
+  elements.period.onclick({target:{dataset:{m:'10080'}}});
+  assert.equal(elements.compare.hidden,true);
+  assert.equal(elements.daily.hidden,true);
+  assert.equal(elements.models.hidden,true);
+  assert.match(elements.cards.innerHTML,/周 · 已结束/);
+ }finally{d.close()}
+});
+
+test('3B-1 per-model uniform weighted tokens, pure-desktop split, and no cross-surface attribution',()=>{
+ const {folder,file,d,addUsage}=reportFixture('model-3b1');
+ try{
+  // Window 1: pure gpt-6.2-sol (must NOT apply assumed 0.25x multiplier, must NOT drop to display)
+  const w1=exampleHistory();
+  w1.periods[0].starts_at=hTime-3*18000000;
+  w1.periods[0].ends_at=hTime-2*18000000;
+  w1.periods[0].used_basis_points=200;
+  w1.periods[0].breakdowns.surface={state:'present',rows:[{key:'desktop_app',basis_points:100},{key:'work_web',basis_points:100}]};
+  w1.periods[0].breakdowns.model={state:'present',rows:[{key:'gpt-6.2-sol',basis_points:100},{key:'gpt-6.3-astra',basis_points:100}]};
+  recordHistory(d,w1);
+  addUsage(w1.periods[0].starts_at+1000,1000,0,'gpt-6.2-sol'); // 1000 + 5*10 = 1050 base weighted tokens
+
+  // Window 2: mixed-model pure desktop (web=0, mobile=0, unknown=0) -> safe to split by official model bp
+  const w2=exampleHistory();
+  w2.periods[0].starts_at=hTime-2*18000000;
+  w2.periods[0].ends_at=hTime-18000000;
+  w2.periods[0].used_basis_points=300;
+  w2.periods[0].breakdowns.surface={state:'present',rows:[{key:'desktop_app',basis_points:300}]};
+  w2.periods[0].breakdowns.model={state:'present',rows:[{key:'gpt-6.3-astra',basis_points:200},{key:'gpt-6.2-sol',basis_points:100}]};
+  recordHistory(d,w2);
+  addUsage(w2.periods[0].starts_at+1000,2000,0,'gpt-6.3-astra'); // 2050
+  addUsage(w2.periods[0].starts_at+2000,4000,0,'gpt-6.2-sol');   // 4050
+
+  // Window 3: mixed-model WITH web activity -> must preserve model_work but NOT cross-attribute official model bp
+  const w3=exampleHistory();
+  w3.periods[0].starts_at=hTime-18000000;
+  w3.periods[0].ends_at=hTime;
+  w3.periods[0].used_basis_points=500;
+  w3.periods[0].breakdowns.surface={state:'present',rows:[{key:'desktop_app',basis_points:300},{key:'work_web',basis_points:200}]};
+  w3.periods[0].breakdowns.model={state:'present',rows:[{key:'gpt-6.3-astra',basis_points:400},{key:'gpt-6.2-astra',basis_points:100}]};
+  recordHistory(d,w3);
+  addUsage(w3.periods[0].starts_at+1000,1000,0,'gpt-6.3-astra'); // 1050
+  addUsage(w3.periods[0].starts_at+2000,1000,0,'gpt-6.2-astra'); // 1050
+
+  const report=analyzeDatabase(file);
+  assert.equal(report.rules,'3B.1');
+  const [x1,x2,x3]=report.windows;
+  // W1: pure gpt-6.2-sol
+  assert.equal(x1.row.model_mix,'pure');
+  assert.equal(x1.row.primary_model,'gpt-6.2-sol');
+  assert.equal(x1.row.weighted_tokens,1050);
+  assert.equal(x1.row.fixed_work,null);
+  assert.equal(x1.row.bucket,'explore');
+  assert.match(x1.row.collection_gaps,/无同窗 RPC/);
+  assert.match(x1.row.metadata_notes,/缓存写入未报告/);
+  // W2: mixed pure desktop
+  assert.equal(x2.row.model_mix,'mixed');
+  assert.equal(x2.row.pure_desktop,true);
+  assert.equal(x2.row.weighted_tokens,6100);
+  assert.match(x2.row.metadata_notes,/多模型混合/);
+  // W3: mixed with web
+  assert.equal(x3.row.model_mix,'mixed');
+  assert.equal(x3.row.pure_desktop,false);
+
+  // Verify CSV includes new 3B-1 columns
+  const csv=reportCsv(report,300);
+  assert.match(csv,/model_mix,primary_model,primary_model_share,weighted_tokens/);
+  assert.match(csv,/collection_gaps,metadata_notes/);
+  assert.match(csv,/model_work_tokens/);
+
+  // Verify dashboard modelStats() aggregation in isolated VM
+  const html=fs.readFileSync(generateReport(folder),'utf8');
+  const elements=Object.fromEntries([...html.matchAll(/ id="([a-zA-Z]+)"/g)].map(m=>[m[1],{children:[],clientWidth:700}]));
+  elements.data.textContent=html.split('id="data">')[1].split('</script>')[0];
+  elements.dim.value='surface';elements.dim.selectedOptions=[{text:'使用端'}];
+  elements.range.value='30';
+  const context={window:{addEventListener(){}},document:{getElementById:id=>elements[id]}};
+  vm.runInNewContext(html.split('<script>')[1].split('</script>')[0],context);
+  const stats=Object.fromEntries(context.modelStats(report.windows,'').map(m=>[m.model,m]));
+  // gpt-6.2-sol: W1 pure (1050 / 1pp) + W2 pure-desktop split (4050 / 1pp) = 5100 / 2pp = 2550
+  assert.equal(stats['gpt-6.2-sol'].pure,1);
+  assert.equal(stats['gpt-6.2-sol'].split,1);
+  assert.equal(stats['gpt-6.2-sol'].work,5100);
+  assert.equal(stats['gpt-6.2-sol'].points,2);
+  assert.equal(stats['gpt-6.2-sol'].rate,2550);
+  // gpt-6.3-astra: W2 pure-desktop split ONLY (2050 / 2pp = 1025); W3 has web so NOT split
+  assert.equal(stats['gpt-6.3-astra'].seen,2);
+  assert.equal(stats['gpt-6.3-astra'].eligible,1);
+  assert.equal(stats['gpt-6.3-astra'].rate,1025);
+  // gpt-6.2-astra: appeared in W3 (mixed with web) -> seen=1, eligible=0, rate=null
+  assert.equal(stats['gpt-6.2-astra'].seen,1);
+  assert.equal(stats['gpt-6.2-astra'].eligible,0);
+  assert.equal(stats['gpt-6.2-astra'].rate,null);
+  assert.match(elements.modelRows.innerHTML,/gpt-6\.2-sol/);
+ }finally{d.close()}
+});
+
 test.after(()=>{db.close();fs.rmSync(dir,{recursive:true})});

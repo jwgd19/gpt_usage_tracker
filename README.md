@@ -19,6 +19,7 @@ Account limits can reflect activity on the web, on mobile, and in cloud tasks. L
 | `Start.cmd` | `node tracker.mjs run` | Start collecting. The terminal command runs in the foreground. Press Ctrl+C to stop. |
 | `Status.cmd` | `node tracker.mjs status` | Show the last local snapshot, heartbeat, and next poll without querying the account. |
 | `Export.cmd` | `node tracker.mjs export` | Write a timestamped folder under `exports/`. |
+| `Report.cmd` | `node report.mjs` | Generate a private offline dashboard and two window reconciliation CSVs. The Windows launcher also opens the dashboard. |
 | `WebToken.cmd` | `node tracker.mjs web-token` | Show the local loopback URL and auth token for the Chrome extension (`web-token rotate` to regenerate). |
 | `EnableAutoStart.cmd` | `node tracker.mjs autostart enable` | Register an optional current-user Windows Scheduled Task (25s logon delay, hidden, no admin required, unlimited runtime). |
 | `DisableAutoStart.cmd` | `node tracker.mjs autostart disable` | Remove the Windows auto-start Scheduled Task without deleting local data. |
@@ -37,6 +38,12 @@ The command-line status messages are in Chinese. The collector checks JSONL and 
 - **Usage history (on by default once paired).** With the same account and workspace in Chrome and Codex, open [Usage → Analytics](https://chatgpt.com/settings/usage?tab=analytics). The extension observes only the page’s own window history fetch. No extra account requests. Check the popup for last sync, source cutoff and coverage. Refresh if the page used cached data. Turning off history clears pending history batches and leaves activity markers enabled. See [Privacy](PRIVACY.md).
 - **Upgrade to 0.2.0.** Stop the old collector, wait for shutdown, and back up the data directory before opening the new version. Start the new collector, reload the unpacked extension and refresh existing ChatGPT tabs. The first database open upgrades the schema to v3. Keep the entire project together, including `extension/history-schema.mjs`.
 - **Sharing.** The official CLI handles authentication and contacts OpenAI. GPTtracker does not send model prompts or store chat text. Usage timestamps and exports can reveal activity patterns. Do not share the entire working folder. See [Privacy](PRIVACY.md) and [Security](SECURITY.md).
+
+### Window reconciliation
+
+Run `Report.cmd` after syncing Usage → Analytics. The standalone report reads the selected profile's existing v3 database in a read-only transaction. It works while the collector is running and makes no account requests. Look in `exports/report-…/` for `report.html`, `reconciliation_5h.csv` and `reconciliation_weekly.csv`. Re-run to refresh. Reports contain private usage patterns and should stay local.
+
+Select a bar to inspect the window, its coverage and the local workload. Official history may lag behind RPC readings. The report uses the latest revision and counts local events from the start up to, but excluding, the earlier of the window end and source cutoff. The five-hour Astra comparison uses the desktop share as a proxy and compares fixed weights against the API estimate. It cannot identify a plan's billing rule or prove exclusive Codex use.
 
 ### Reading the exports
 
@@ -72,6 +79,7 @@ GPTtracker 是一款 Windows 本地用量记录工具。它记录 **ChatGPT 和 
 | `Start.cmd` | `node tracker.mjs run` | 启动采集。终端命令在前台运行，按 Ctrl+C 停止。 |
 | `Status.cmd` | `node tracker.mjs status` | 查看本地快照、心跳和下次查询时间，不发起账户查询。 |
 | `Export.cmd` | `node tracker.mjs export` | 将 CSV 写入 `exports/` 下按时间命名的文件夹。 |
+| `Report.cmd` | `node report.mjs` | 生成离线看板与两份对账 CSV。双击启动器还会打开报告。 |
 | `WebToken.cmd` | `node tracker.mjs web-token` | 查看供 Chrome 插件填写的本机地址与随机密钥（加 `rotate` 可重新生成）。 |
 | `EnableAutoStart.cmd` | `node tracker.mjs autostart enable` | 可选：为当前 Windows 用户注册开机静默自启任务（登录后延迟 25 秒、不弹黑框、无需管理员、不限运行天数、电池可用）。 |
 | `DisableAutoStart.cmd` | `node tracker.mjs autostart disable` | 一键取消开机自启任务，不影响本地数据。 |
@@ -90,6 +98,16 @@ GPTtracker 是一款 Windows 本地用量记录工具。它记录 **ChatGPT 和 
 - **官方历史同步**配对后默认开启。确认网页和 Codex 账号及工作区一致，打开 [Usage → Analytics](https://chatgpt.com/settings/usage?tab=analytics)。扩展仅观察页面已有的窗口历史请求，不额外查询账户。弹窗显示最近入库、官方截止时间和覆盖状态。缓存命中可能没有新请求，可刷新页面。关闭开关会清空未发送的历史，网页活动标记继续工作。
 - **升级至 0.2.0** 先停止旧采集器，等待退出，备份数据目录。保留完整项目（含 `extension/history-schema.mjs`），再启动新版、在 Chrome 扩展管理页重新加载扩展并刷新已有 ChatGPT 标签。新版首次打开数据库时自动升级到 v3。旧版已清理的数据无法凭空恢复。
 - **分享前**请注意，官方 CLI 负责登录和联网查询。GPTtracker 不向模型发送提示词，也不保存聊天正文，但用量时间和导出文件可能暴露活动规律。请勿分享整个工作目录。详见[隐私说明](PRIVACY.md)和[安全反馈](SECURITY.md)。
+
+### 窗口对账与离线看板
+
+在 Chrome 打开 Usage → Analytics 同步历史，然后双击 `Report.cmd`。命令行也可用 `node report.mjs` 或 `npm run report`。报告只读当前配置已有的 v3 库，不执行导入、迁移或账户查询。采集器可以继续运行。每次生成一个独立的 `exports/report-…/` 目录，打开旧文件不会自动刷新。
+
+- `report.html` 在本地浏览器打开。切换五小时和周窗口，选择使用端、模型、发起方式或会话来源。点击柱形或表格行查看同窗 RPC、Token、网页活动和质量标记。首屏数量按全部历史统计，图表和长上下文对照使用所选范围，状态筛选只影响明细表。
+- `reconciliation_5h.csv` 和 `reconciliation_weekly.csv` 每个逻辑窗口各一行。时间戳为 UTC 毫秒，报告按浏览器本地时区显示。按最新修订从起点算到窗口终点和官方截止中较早者，含起点、不含终点。分组列为 JSON 基点映射，各自独立核对。空值表示未知。心跳覆盖率、缓存比、长上下文工作量占比以 0 到 1 表示。边界容差已知时，`inner_work` 和 `outer_work` 分别收窄、放宽窗口两端，同时不越过官方截止。
+- 先检查窗口重叠、重置冲突、来源分项误差和采集中断，再区分证据不足的展示或探索样本。状态只作筛查，所有窗口仍可复核。网页活动通过现有分类器判断，覆盖率由实时心跳估计，二者相互独立。
+- 每日加权 Token = `fixed_work × 125000`，即未缓存输入 + 0.05 × 缓存输入 + 5 × 输出。按所选 5 小时窗口的本地开始日归组，合计加权 Token 除以同组桌面扣点得到每 1% 对应的工作量。默认包含候选和探索样本，可单独切换是否纳入采集中断窗口。无匹配或分母为零时不计算比值。
+- `fixed_work` 仅对 GPT-6.3 Astra 采用每百万未缓存输入、缓存输入和输出 8、0.4、40 的固定权重。与 `api_usd` 分列，后者沿用原有估价。两种口径均不另加推理 Token，缓存写入未报告时按现有估价假设计算并标记，明确有额外写入或缺失缓存输入时不做估价。桌面扣点只使用 `desktop_app`，不将未知来源分给定时任务。对照图按总扣点除以总工作量，仅用于检验计量假设。
 
 ### 如何解读导出数据
 

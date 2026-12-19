@@ -115,7 +115,9 @@ export function createBridge({db,token,port=DEFAULT_WEB_PORT,now=()=>Date.now()}
      });
      return send(200,{ok:true,...summary});
     }catch(e){
-     if(e?.code)return send(400,{error:e.code});
+     if(e?.isValidation)return send(400,{error:e.code});
+     if(e?.code==='ERR_SQLITE_ERROR'&&(e.errcode===5||e.errcode===6||/locked|busy/i.test(String(e.message))))
+      return send(503,{error:'database_busy'});
      return send(500,{error:'internal_error'});
     }
    });

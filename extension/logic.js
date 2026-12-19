@@ -32,7 +32,12 @@ export function pruneTabs(tabsMap={},nowMs=Date.now(),ttlMs=TAB_TTL_MS){
  return {tabs,activeTabs,generating};
 }
 
-export function enqueueEvents(queue=[],incoming=[],maxQueue=MAX_QUEUE){
+export function configChanged(prev,next){
+ if(!prev?.valid||!next?.valid)return true;
+ return prev.port!==next.port||prev.token!==next.token;
+}
+
+export function enqueueBounded(queue=[],incoming=[],maxQueue=MAX_QUEUE){
  const list=Array.isArray(queue)?[...queue]:[];
  const seen=new Set(list.map(e=>e?.event_id).filter(Boolean));
  for(const ev of Array.isArray(incoming)?incoming:[incoming]){
@@ -40,7 +45,15 @@ export function enqueueEvents(queue=[],incoming=[],maxQueue=MAX_QUEUE){
   seen.add(ev.event_id);
   list.push(ev);
  }
- return list.length>maxQueue?list.slice(list.length-maxQueue):list;
+ if(list.length>maxQueue){
+  const dropped=list.length-maxQueue;
+  return {queue:list.slice(dropped),dropped};
+ }
+ return {queue:list,dropped:0};
+}
+
+export function enqueueEvents(queue=[],incoming=[],maxQueue=MAX_QUEUE){
+ return enqueueBounded(queue,incoming,maxQueue).queue;
 }
 
 export function buildHeartbeat({activeTabs=0,generating=false,extVersion='0.1.0',nowMs=Date.now(),id}){

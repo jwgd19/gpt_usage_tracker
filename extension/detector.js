@@ -66,6 +66,12 @@
    }
   }
 
+  function reset(){
+   clearTimer();
+   activeRunId=null;
+   cancelAt=0;
+  }
+
   function dispose(){
    clearTimer();
    if(activeRunId===null)return null;
@@ -78,6 +84,7 @@
   return {
    observe,
    markCancelClick,
+   reset,
    dispose,
    isGenerating(){return activeRunId!==null}
   };

@@ -3,10 +3,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {zstdCompressSync} from 'node:zlib';
 import {DatabaseSync} from 'node:sqlite';
-import {open,scan,classify,sample,exportData,SCHEMA_VERSION,validateWebEvent,recordWebEvent,classifyWebInterval} from './store.mjs';
+import {open,scan,classify,sample,exportData,readTransaction,SCHEMA_VERSION,validateWebEvent,recordWebEvent,classifyWebInterval,createWebClassifier} from './store.mjs';
 import vm from 'node:vm';
 import {createBridge,ensureToken,parseWebPort} from './bridge.mjs';
-import {normalizeConfig,pruneTabs,enqueueEvents,buildHeartbeat} from './extension/logic.js';
+import {normalizeConfig,configChanged,pruneTabs,enqueueEvents,enqueueBounded,buildHeartbeat} from './extension/logic.js';
 const db=open(':memory:');
 const dir=fs.mkdtempSync('test-');
 const file=dir+'/a.jsonl';
@@ -55,7 +55,8 @@ test('zero retained, missing ignored, CSV exported',()=>{
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {locate} from './rpc.mjs';
-import {storage} from './profiles.mjs';
+import {storage,acquireLock,isControlLive} from './profiles.mjs';
+import {taskName,buildTaskXml,enableAutoStart,disableAutoStart,queryAutoStart} from './autostart.mjs';
 
 test('CLI resolution: override, installed package, absolute PATH, missing CLI',()=>{
  const bin=path.resolve(dir,'codex.exe');
@@ -75,7 +76,7 @@ test('default location stays compatible, different Codex homes stay separate',()
 });
 test('fresh copy ignores seed, imports only the selected profile and exports locally',()=>{
  const base=path.resolve(dir,'clean');fs.mkdirSync(base);
- for(const f of ['tracker.mjs','client.mjs','rpc.mjs','store.mjs','profiles.mjs','bridge.mjs'])fs.copyFileSync(new URL(f,import.meta.url),path.join(base,f));
+ for(const f of ['tracker.mjs','client.mjs','rpc.mjs','store.mjs','profiles.mjs','bridge.mjs','autostart.mjs'])fs.copyFileSync(new URL(f,import.meta.url),path.join(base,f));
  fs.writeFileSync(path.join(base,'seed.jsonl'),'deliberately invalid');
  for(const name of ['alice','bob']){
   const home=path.resolve(dir,name);
@@ -374,6 +375,383 @@ test('extension logic, stop-button debounce detector, and minimal manifest guard
  assert.deepEqual(manifest.permissions,['storage','alarms']);
  assert.deepEqual(manifest.host_permissions,['http://127.0.0.1/*','https://chatgpt.com/*','https://chat.openai.com/*']);
  assert.equal(manifest.content_scripts[0].all_frames,false);
+});
+
+test('single-instance lock blocks duplicates and ignores pre-boot recycled PIDs',async()=>{
+ const lockFolder=path.resolve(dir,'lock-profile');
+ fs.mkdirSync(lockFolder,{recursive:true});
+ const first=await acquireLock(lockFolder);
+ assert.ok(first);
+ const second=await acquireLock(lockFolder);
+ assert.equal(second,null);
+ await first.close();
+ const third=await acquireLock(lockFolder);
+ assert.ok(third);
+ await third.close();
+
+ const nowMs=1766000000000;
+ const uptimeSec=600; // booted 10 minutes ago
+ // Alive PID with recent heartbeat in current boot -> live
+ assert.equal(isControlLive({pid:1234,beat:nowMs-5000},{nowMs,uptimeSec,checkPid:()=>true}),true);
+ // Recycled PID whose heartbeat predates reboot -> NOT live
+ assert.equal(isControlLive({pid:1234,beat:nowMs-900000},{nowMs,uptimeSec,checkPid:()=>true}),false);
+ assert.equal(isControlLive({pid:1234,beat:nowMs-900000},{nowMs,uptimeSec,maxAgeMs:null,checkPid:()=>true}),false);
+ // Stale heartbeat in current boot: run() allows takeover, status() still reports running/delayed
+ assert.equal(isControlLive({pid:1234,beat:nowMs-180000},{nowMs,uptimeSec,maxAgeMs:120000,checkPid:()=>true}),false);
+ assert.equal(isControlLive({pid:1234,beat:nowMs-180000},{nowMs,uptimeSec,maxAgeMs:null,checkPid:()=>true}),true);
+ // Dead PID -> NOT live
+ assert.equal(isControlLive({pid:1234,beat:nowMs-1000},{nowMs,uptimeSec,checkPid:()=>false}),false);
+});
+
+test('autostart task naming, XML generation, legacy ownership, and distinct query states',()=>{
+ const home=path.resolve(dir,'u'),base=path.resolve(dir,'repo & space'),base2=path.resolve(dir,'repo-copy-2');
+ const n1=taskName(base,home);
+ assert.match(n1,/^GPTtracker-[a-f0-9]{12}$/);
+ assert.equal(taskName(base,home,path.join(home,'.codex')),n1);
+ // Two separate copies of the repo must NOT collide even with default CODEX_HOME
+ assert.notEqual(taskName(base2,home),n1);
+ const customName=taskName(base,home,path.join(home,'alt'));
+ assert.match(customName,/^GPTtracker-[a-f0-9]{12}$/);
+ assert.notEqual(customName,n1);
+
+ const xml=buildTaskXml({
+  userId:'PC\\alice',
+  nodePath:'C:\\Program Files\\nodejs\\node.exe',
+  scriptPath:path.join(base,'tracker.mjs'),
+  workingDir:base,
+  env:{CODEX_HOME:path.join(home,'alt'),TRACKER_WEB_PORT:'49001'}
+ });
+ assert.match(xml,/<Delay>PT25S<\/Delay>/);
+ assert.match(xml,/<ExecutionTimeLimit>PT0S<\/ExecutionTimeLimit>/);
+ assert.match(xml,/<DisallowStartIfOnBatteries>false<\/DisallowStartIfOnBatteries>/);
+ assert.match(xml,/<StopIfGoingOnBatteries>false<\/StopIfGoingOnBatteries>/);
+ assert.match(xml,/<MultipleInstancesPolicy>IgnoreNew<\/MultipleInstancesPolicy>/);
+ assert.match(xml,/<LogonType>InteractiveToken<\/LogonType>/);
+ assert.match(xml,/<RunLevel>LeastPrivilege<\/RunLevel>/);
+ assert.match(xml,/conhost\.exe/);
+ assert.match(xml,/--headless/);
+ assert.match(xml,/--codex-home/);
+ assert.match(xml,/--web-port 49001/);
+ assert.match(xml,/repo &amp; space/);
+
+ // Mocked schtasks enable / legacy migration / query states / disable
+ const calls=[];
+ let xmlSeen='';
+ let legacyOwner=base; // legacy 'GPTtracker' owned by base, NOT base2
+ let queryMode='ready';
+ let deleteCount=0;
+ const mockRun=(bin,args)=>{
+  calls.push([path.basename(bin).toLowerCase(),args]);
+  if(args[0]==='/Create'){
+   const xmlIdx=args.indexOf('/XML');
+   const buf=fs.readFileSync(args[xmlIdx+1]);
+   assert.equal(buf[0],0xff);assert.equal(buf[1],0xfe); // UTF-16LE BOM
+   xmlSeen=buf.subarray(2).toString('utf16le');
+   return '';
+  }
+  if(args[0]==='/Query'&&args.includes('/XML')&&args[2]==='GPTtracker'){
+   if(!legacyOwner){const e=new Error('cannot find');e.stderr=e.message;throw e}
+   return `<Task><Actions><Exec><WorkingDirectory>${legacyOwner.replaceAll('&','&amp;')}</WorkingDirectory></Exec></Actions></Task>`;
+  }
+  if(args[0]==='/Query'){
+   if(queryMode==='ready')return 'Status: Ready\n';
+   if(queryMode==='disabled')return 'Status: Disabled\n';
+   if(queryMode==='not_found'){const e=new Error('ERROR: The system cannot find the file specified.');e.stderr=e.message;throw e}
+   if(queryMode==='access_denied'){const e=new Error('ERROR: Access is denied.');e.stderr=e.message;throw e}
+   const e=new Error('ERROR: Unexpected scheduler failure');e.stderr=e.message;throw e;
+  }
+  if(args[0]==='/Delete'){
+   if(args[2]==='GPTtracker'){legacyOwner=null;return ''}
+   deleteCount++;
+   if(deleteCount>1){const e=new Error('ERROR: The system cannot find the file specified.');e.stderr=e.message;throw e}
+   return '';
+  }
+  return '';
+ };
+ // Another copy must NOT delete base's legacy task
+ enableAutoStart({base:base2,home,env:{USERNAME:'alice',USERDOMAIN:'PC'},nodePath:'C:\\node.exe',run:mockRun});
+ assert.equal(legacyOwner,base);
+ // Enabling base migrates & cleans up its own legacy task
+ const en=enableAutoStart({base,home,env:{USERNAME:'alice',USERDOMAIN:'PC'},nodePath:'C:\\node.exe',run:mockRun});
+ assert.equal(en.name,n1);
+ assert.equal(en.migratedLegacy,true);
+ assert.equal(legacyOwner,null);
+ assert.match(xmlSeen,/<ExecutionTimeLimit>PT0S<\/ExecutionTimeLimit>/);
+ const createdXmlPath=calls[0][1][calls[0][1].indexOf('/XML')+1];
+ assert.equal(fs.existsSync(createdXmlPath),false);
+ // Distinct query states
+ queryMode='ready';
+ assert.equal(queryAutoStart({base,home,env:{},run:mockRun}).state,'enabled');
+ queryMode='disabled';
+ assert.deepEqual(queryAutoStart({base,home,env:{},run:mockRun}),{name:n1,state:'disabled',enabled:false});
+ queryMode='not_found';
+ assert.equal(queryAutoStart({base,home,env:{},run:mockRun}).state,'not_found');
+ queryMode='access_denied';
+ assert.equal(queryAutoStart({base,home,env:{},run:mockRun}).state,'access_denied');
+ queryMode='error';
+ assert.equal(queryAutoStart({base,home,env:{},run:mockRun}).state,'error');
+ assert.equal(disableAutoStart({base,home,env:{},run:mockRun}).removed,true);
+ assert.equal(disableAutoStart({base,home,env:{},run:mockRun}).removed,false);
+});
+
+test('P0-1 regression: cross-interval active run, stop boundary, and null generating state',()=>{
+ const base=1766000000000;
+ // Case 1: gen_start at +10, generating=1 beat at +15, no gen_end -> (20, 40] must be web_active
+ const c1=[
+  {at:base,client_at:base,kind:'heartbeat',generating:0,run_id:null},
+  {at:base+10,client_at:base+10,kind:'gen_start',generating:null,run_id:'r1'},
+  {at:base+15,client_at:base+15,kind:'heartbeat',generating:1,run_id:null}
+ ];
+ assert.equal(classifyWebInterval(base+20,base+40,c1,[]),'web_active');
+
+ // Case 2: idle beat at 0, stop at +10, no beats after -> (20, 40] must be unknown
+ const c2=[{at:base,client_at:base,kind:'heartbeat',generating:0,run_id:null}];
+ const h2=[{at:base+10,kind:'stop'}];
+ assert.equal(classifyWebInterval(base+20,base+40,c2,h2),'unknown');
+ // After fresh live idle beats at +20 and +35, (25, 45] cleanly recovers to web_idle
+ const c2Recovered=[
+  ...c2,
+  {at:base+20,client_at:base+20,kind:'heartbeat',generating:0,run_id:null},
+  {at:base+35,client_at:base+35,kind:'heartbeat',generating:0,run_id:null}
+ ];
+ assert.equal(classifyWebInterval(base+25,base+45,c2Recovered,h2),'web_idle');
+
+ // Case 3: heartbeats with generating=null cannot prove web_idle -> unknown
+ const c3=[
+  {at:base,client_at:base,kind:'heartbeat',generating:null,run_id:null},
+  {at:base+30,client_at:base+30,kind:'heartbeat',generating:null,run_id:null}
+ ];
+ assert.equal(classifyWebInterval(base+20,base+40,c3,[]),'unknown');
+
+ // Case 4: unclosed run without idle beat does not infinitely extrapolate as web_active or falsely mark web_idle
+ const c4=[
+  {at:base,client_at:base,kind:'heartbeat',generating:0,run_id:null},
+  {at:base+1000,client_at:base+1000,kind:'gen_start',generating:null,run_id:'r_abandoned'}
+ ];
+ assert.equal(classifyWebInterval(base+20000,base+40000,c4,[]),'web_active');
+ assert.equal(classifyWebInterval(base+200000,base+240000,c4,[]),'unknown');
+ // Once a subsequent live idle beat confirms generating=0, later interval recovers to web_idle
+ const c4Recovered=[
+  ...c4,
+  {at:base+60000,client_at:base+60000,kind:'heartbeat',generating:0,run_id:null},
+  {at:base+120000,client_at:base+120000,kind:'heartbeat',generating:0,run_id:null}
+ ];
+ assert.equal(classifyWebInterval(base+90000,base+150000,c4Recovered,[]),'web_idle');
+});
+
+test('P0-2 regression: delayed replay maps activity to client_at and invalidates offline idle proof',()=>{
+ const T=1766001000000;
+ const events=[
+  {at:T-120000,client_at:T-120000,kind:'heartbeat',generating:0,run_id:null},
+  {at:T,client_at:T-90000,kind:'heartbeat',generating:0,run_id:null},
+  {at:T,client_at:T-80000,kind:'gen_start',generating:null,run_id:'r_delay'},
+  {at:T,client_at:T-70000,kind:'gen_end',generating:null,run_id:'r_delay'}
+ ];
+ // Original interval (T-100s, T-50s] must be web_active (NOT web_idle)
+ assert.equal(classifyWebInterval(T-100000,T-50000,events,[]),'web_active');
+ // Reconnect interval (T-50s, T+1ms] must be unknown (NOT falsely web_active and NOT falsely web_idle)
+ assert.equal(classifyWebInterval(T-50000,T+1,events,[]),'unknown');
+ // Wild client clock rollback/ahead marks unknown instead of web_idle
+ const skewed=[
+  {at:T-60000,client_at:T-60000,kind:'heartbeat',generating:0,run_id:null},
+  {at:T,client_at:T+300000,kind:'heartbeat',generating:0,run_id:null}
+ ];
+ assert.equal(classifyWebInterval(T-30000,T+10000,skewed,[]),'unknown');
+});
+
+test('P0-4 regression: SQLite write lock returns HTTP 503 (retryable) instead of HTTP 400',async()=>{
+ const busyPath=path.join(dir,'busy-bridge.sqlite');
+ const bridgeDb=open(busyPath);
+ bridgeDb.exec('PRAGMA busy_timeout=10;');
+ const lockerDb=open(busyPath);
+ const tok='b'.repeat(64);
+ const bridge=createBridge({db:bridgeDb,token:tok,port:0});
+ const {host,port}=await bridge.start();
+ const baseUrl=`http://${host}:${port}`;
+ try{
+  lockerDb.exec('BEGIN IMMEDIATE');
+  const busyRes=await fetch(`${baseUrl}/v1/events`,{
+   method:'POST',
+   headers:{Authorization:`Bearer ${tok}`,'Content-Type':'application/json'},
+   body:JSON.stringify({event_id:'evt_busy_0001',kind:'heartbeat',active_tabs:0,generating:false,client_at:1766000000000})
+  });
+  assert.equal(busyRes.status,503);
+  assert.equal((await busyRes.json()).error,'database_busy');
+  lockerDb.exec('COMMIT');
+  // Retry same event after unlock succeeds cleanly once
+  const okRes=await fetch(`${baseUrl}/v1/events`,{
+   method:'POST',
+   headers:{Authorization:`Bearer ${tok}`,'Content-Type':'application/json'},
+   body:JSON.stringify({event_id:'evt_busy_0001',kind:'heartbeat',active_tabs:0,generating:false,client_at:1766000000000})
+  });
+  assert.equal(okRes.status,200);
+  assert.deepEqual(await okRes.json(),{ok:true,accepted:1,duplicates:0});
+  assert.equal(bridgeDb.prepare('select count(*) n from web_events').get().n,1);
+ }finally{
+  await bridge.close();
+  try{lockerDb.exec('ROLLBACK')}catch{}
+  lockerDb.close();
+  bridgeDb.close();
+ }
+});
+
+test('P0-3 & P0-4 regression: extension isolates queues across config switch, retries 503, isolates bad 400 items',async()=>{
+ assert.equal(configChanged({valid:true,port:47821,token:'a'.repeat(64)},{valid:true,port:47821,token:'a'.repeat(64)}),false);
+ assert.equal(configChanged({valid:true,port:47821,token:'a'.repeat(64)},{valid:true,port:47822,token:'a'.repeat(64)}),true);
+ assert.equal(configChanged({valid:true,port:47821,token:'a'.repeat(64)},{valid:true,port:47821,token:'b'.repeat(64)}),true);
+ assert.equal(enqueueBounded([{event_id:'e1'}],[{event_id:'e2'},{event_id:'e3'}],2).dropped,1);
+
+ // Mock Chrome MV3 APIs + fetch to test real extension/background.js end-to-end
+ const localStore={};
+ const sessionStore={};
+ const listeners={msg:null,alarm:null};
+ const makeStorage=bag=>({
+  async get(keys){
+   if(typeof keys==='string')return {[keys]:bag[keys]};
+   const out={};for(const k of keys)out[k]=bag[k];return out;
+  },
+  async set(obj){Object.assign(bag,obj)}
+ });
+ const prevChrome=globalThis.chrome;
+ const prevFetch=globalThis.fetch;
+ const sentByUrl=[];
+ let fetchResponder=async()=>({status:200,async json(){return {ok:true}}});
+
+ globalThis.chrome={
+  runtime:{
+   getManifest:()=>({version:'0.1.0'}),
+   onInstalled:{addListener(){}},
+   onStartup:{addListener(){}},
+   onMessage:{addListener(fn){listeners.msg=fn}}
+  },
+  alarms:{
+   async get(){return {name:'gpttracker-heartbeat'}},
+   create(){},
+   onAlarm:{addListener(fn){listeners.alarm=fn}}
+  },
+  storage:{local:makeStorage(localStore),session:makeStorage(sessionStore)}
+ };
+ globalThis.fetch=async(url,opts)=>{
+  sentByUrl.push({url,method:opts?.method||'GET',auth:opts?.headers?.Authorization,body:opts?.body?JSON.parse(opts.body):null});
+  return fetchResponder(url,opts);
+ };
+
+ const sendMsg=msg=>new Promise(resolve=>{
+  const asyncReply=listeners.msg(msg,{},resolve);
+  if(!asyncReply)setTimeout(()=>resolve(null),25);
+ });
+
+ try{
+  await import('./extension/background.js?test='+Date.now());
+  const tokA='a'.repeat(64),tokB='b'.repeat(64);
+  // 1) Events before first configuration must NOT be queued
+  await sendMsg({type:'web_event',tabKey:'tab_pre',event:{event_id:'evt_pre_0001',kind:'gen_start',tab_key:'tab_pre',run_id:'run_pre',client_at:1766000000000}});
+  assert.equal((sessionStore.queue||[]).length,0);
+
+  // 2) Configure A while A is offline -> event stays queued for A
+  fetchResponder=async()=>{throw new Error('offline')};
+  await sendMsg({type:'save_config',config:{port:47821,token:tokA}});
+  await sendMsg({type:'web_event',tabKey:'tab_a',event:{event_id:'evt_a_000001',kind:'gen_start',tab_key:'tab_a',run_id:'run_a',client_at:1766000001000}});
+  assert.ok(sessionStore.queue.some(e=>e.event_id==='evt_a_000001'));
+
+  // 3) Switch config to B (different port & token) -> A's queued gen_start must NEVER be sent to B
+  sentByUrl.length=0;
+  fetchResponder=async()=>({status:200,async json(){return {ok:true}}});
+  const resB=await sendMsg({type:'save_config',config:{port:47822,token:tokB}});
+  assert.equal(resB.ok,true);
+  const postedToB=sentByUrl.filter(x=>x.method==='POST').flatMap(x=>x.body?.events||[]);
+  assert.equal(postedToB.some(e=>e.event_id==='evt_a_000001'),false);
+  assert.equal(postedToB.every(e=>e.kind==='heartbeat'),true);
+
+  // 4) HTTP 503 preserves queue and succeeds on retry
+  sentByUrl.length=0;
+  fetchResponder=async()=>({status:503,async json(){return {error:'database_busy'}}});
+  await sendMsg({type:'web_event',tabKey:'tab_b',event:{event_id:'evt_b_503001',kind:'gen_start',tab_key:'tab_b',run_id:'run_b1',client_at:1766000002000}});
+  assert.deepEqual(sessionStore.queue.map(e=>e.event_id),['evt_b_503001']);
+  // Same config re-save keeps queue intact and delivers it once
+  fetchResponder=async()=>({status:200,async json(){return {ok:true}}});
+  await sendMsg({type:'save_config',config:{port:47822,token:tokB}});
+  assert.equal(sessionStore.queue.length,0);
+  assert.ok(sentByUrl.some(x=>x.method==='POST'&&x.body?.events?.some(e=>e.event_id==='evt_b_503001')));
+
+  // 5) HTTP 400 on mixed batch isolates bad item and delivers valid items
+  sessionStore.queue=[
+   {event_id:'evt_good_001',kind:'heartbeat',active_tabs:0,generating:false,client_at:1766000003000},
+   {event_id:'bad',kind:'heartbeat',bad_field:'x'},
+   {event_id:'evt_good_002',kind:'heartbeat',active_tabs:0,generating:false,client_at:1766000004000}
+  ];
+  const acceptedSingle=[];
+  fetchResponder=async(url,opts)=>{
+   if(url.endsWith('/v1/health'))return {status:200};
+   const evs=JSON.parse(opts.body).events;
+   if(evs.some(e=>e.bad_field))return {status:400};
+   acceptedSingle.push(...evs.map(e=>e.event_id));
+   return {status:200};
+  };
+  await sendMsg({type:'ping_now'});
+  assert.equal(sessionStore.queue.length,0);
+  assert.ok(acceptedSingle.includes('evt_good_001'));
+  assert.ok(acceptedSingle.includes('evt_good_002'));
+  assert.equal(localStore.status.droppedCount,1);
+ }finally{
+  globalThis.chrome=prevChrome;
+  globalThis.fetch=prevFetch;
+ }
+});
+
+test('P1-2 & P2 regression: BFCache reset/pageshow restore and fast linear classifier with readTransaction',()=>{
+ // BFCache pagehide(persisted=true) must NOT emit gen_cancel, and pageshow(persisted=true) re-attaches without duplicating
+ const winListeners={},docListeners={},sentMsgs=[];
+ let obsCount=0,obsDisconnects=0,stopPresent=true;
+ const sandbox={
+  globalThis:{},
+  crypto:{randomUUID:()=>'11111111-2222-3333-4444-555555555555'},
+  chrome:{runtime:{sendMessage:m=>{sentMsgs.push(m);return Promise.resolve()}}},
+  document:{
+   documentElement:{},
+   querySelector:()=>stopPresent?{}:null,
+   addEventListener:(ev,fn)=>{(docListeners[ev]??=[]).push(fn)}
+  },
+  window:{addEventListener:(ev,fn)=>{(winListeners[ev]??=[]).push(fn)}},
+  MutationObserver:class{observe(){obsCount++}disconnect(){obsDisconnects++}},
+  setTimeout,clearTimeout,setInterval:()=>1,clearInterval:()=>{}
+ };
+ sandbox.globalThis=sandbox;
+ vm.runInNewContext(fs.readFileSync(new URL('./extension/detector.js',import.meta.url),'utf8'),sandbox);
+ vm.runInNewContext(fs.readFileSync(new URL('./extension/content.js',import.meta.url),'utf8'),sandbox);
+ assert.equal(obsCount,1);
+ assert.equal(sentMsgs.some(m=>m.type==='web_event'&&m.event.kind==='gen_start'),true);
+ // Simulate BFCache pagehide -> must disconnect observer & NOT emit gen_cancel
+ sentMsgs.length=0;
+ winListeners.pagehide[0]({persisted:true});
+ assert.equal(obsDisconnects,1);
+ assert.equal(sentMsgs.some(m=>m.type==='web_event'&&m.event.kind==='gen_cancel'),false);
+ assert.equal(sentMsgs.some(m=>m.type==='tab_bye'),true);
+ // Simulate BFCache pageshow -> re-observes & pings without adding extra listeners
+ sentMsgs.length=0;stopPresent=false;
+ winListeners.pageshow[0]({persisted:true});
+ assert.equal(obsCount,2);
+ assert.equal(winListeners.pagehide.length,1);
+ assert.equal(sentMsgs.some(m=>m.type==='tab_ping'),true);
+
+ // P2: pre-indexed classifier handles 10,000 heartbeats x 200 intervals quickly & consistently
+ const t0=1766000000000;
+ const manyBeats=[];
+ for(let i=0;i<10000;i++)manyBeats.push({at:t0+i*60000,client_at:t0+i*60000,kind:'heartbeat',generating:0,run_id:null});
+ const started=Date.now();
+ const fast=createWebClassifier(manyBeats,[]);
+ for(let i=0;i<200;i++)assert.equal(fast.classify(t0+(i+1)*300000,t0+(i+2)*300000),'web_idle');
+ assert.ok(Date.now()-started<1000);
+
+ // P2: readTransaction exports cleanly without blocking
+ const expPath=path.join(dir,'ro-export.sqlite');
+ const expDb=open(expPath);
+ const expOut=path.join(dir,'ro-out');
+ try{
+  sample(expDb,'rpc',{at:t0,plan:'plus',windows:[[300,10,Math.floor(t0/1000)+18000]]});
+  readTransaction(expDb,()=>exportData(expDb,expOut));
+  assert.ok(fs.existsSync(path.join(expOut,'windows.csv')));
+ }finally{expDb.close()}
 });
 
 test.after(()=>{db.close();fs.rmSync(dir,{recursive:true})});

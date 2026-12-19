@@ -22,8 +22,10 @@ function renderStatus(status={}){
  badge.className='badge '+state;
  badgeText.textContent=LABELS[state]||'未知';
  lastBeat.textContent=status.lastHeartbeatAt?new Date(status.lastHeartbeatAt).toLocaleTimeString():'暂无';
- activeTabs.textContent=String(status.activeTabs??0);
- queueSize.textContent=String(status.queueSize??0);
+ const tabs=status.activeTabs??0;
+ activeTabs.textContent=tabs>0?`${tabs} 个`:'0（旧标签请刷新）';
+ const q=status.queueSize??0,dropped=status.droppedCount??0;
+ queueSize.textContent=dropped>0?`${q} / 丢弃 ${dropped}（存在缺口）`:String(q);
  errMsg.textContent=status.lastError||'';
 }
 

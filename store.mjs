@@ -7,6 +7,9 @@ import {createHash} from 'node:crypto';
 export const day=86400000;
 export const SCHEMA_VERSION=2;
 export const HEARTBEAT_TIMEOUT_MS=150000;
+export const LIVE_HEARTBEAT_LAG_MS=15000;
+const MAX_CLOCK_AHEAD_MS=30000;
+const MAX_REPLAY_LAG_MS=30*60000;
 const COSTS_VIEW_SQL=`CREATE VIEW costs AS SELECT *,input>272000 AS long_context,
  CASE WHEN model IN ('gpt-6.3-astra','gpt-6.2-astra','gpt-6.2-sol') AND cached IS NOT NULL AND coalesce(cache_write,0)=0 AND quality!='aggregate' THEN
  round(((8*(input-cached)+0.4*cached)*(CASE WHEN input>272000 THEN 2 ELSE 1 END)
@@ -40,6 +43,9 @@ export function open(file){
 export function transaction(db,fn){
  db.exec('BEGIN IMMEDIATE');try{const result=fn();db.exec('COMMIT');return result}catch(e){db.exec('ROLLBACK');throw e}
 }
+export function readTransaction(db,fn){
+ db.exec('BEGIN DEFERRED');try{const result=fn();db.exec('COMMIT');return result}catch(e){db.exec('ROLLBACK');throw e}
+}
 export function sample(db,source,{at,plan,windows}){
  const insert=db.prepare('INSERT OR IGNORE INTO samples VALUES(?,?,?,?,?,?)');
  for(const [min,pct,reset] of windows){
@@ -62,7 +68,7 @@ const WEB_FIELDS=new Set(['event_id','kind','tab_key','run_id','client_at','acti
 const WEB_KINDS=new Set(['gen_start','gen_end','gen_cancel','heartbeat']);
 const WEB_ID=/^[a-z0-9_-]{8,64}$/i;
 const WEB_KEY=/^[a-z0-9_-]{4,64}$/i;
-function badWeb(code){const e=new Error(code);e.code=code;return e}
+function badWeb(code){const e=new Error(code);e.code=code;e.isValidation=true;return e}
 export function validateWebEvent(input){
  if(!input||typeof input!=='object'||Array.isArray(input))throw badWeb('invalid_payload');
  for(const k of Object.keys(input))if(!WEB_FIELDS.has(k))throw badWeb('unknown_field');
@@ -116,35 +122,108 @@ export function recordWebEvent(db,input,nowMs=Date.now()){
  db.prepare('INSERT INTO web_events VALUES(?,?,?,?,?,?,?,?,?)').run(ev.event_id,at,ev.client_at,ev.kind,ev.tab_key,ev.run_id,ev.active_tabs,ev.generating,ev.ext_version);
  return {accepted:true,duplicate:false};
 }
-export function classifyWebInterval(startAt,endAt,events,healthEvents=[],timeoutMs=HEARTBEAT_TIMEOUT_MS){
- if(!Number.isFinite(startAt)||!Number.isFinite(endAt)||endAt<=startAt)return null;
+function upperBound(arr,target,pick=x=>x){
+ let lo=0,hi=arr.length;
+ while(lo<hi){const mid=(lo+hi)>>1;if(pick(arr[mid])<=target)lo=mid+1;else hi=mid}
+ return lo;
+}
+export function createWebClassifier(events,healthEvents=[],timeoutMs=HEARTBEAT_TIMEOUT_MS){
+ const discontinuities=[];
  for(const h of healthEvents){
-  if((h.kind==='clock_gap'||h.kind==='stop'||h.kind==='previous_exit_unclean')&&h.at>startAt&&h.at<=endAt)return 'unknown';
+  if((h.kind==='clock_gap'||h.kind==='stop'||h.kind==='previous_exit_unclean')&&Number.isFinite(h.at))
+   discontinuities.push(h.at);
  }
- const sorted=[...events].sort((a,b)=>a.at-b.at);
- const beats=sorted.filter(e=>e.kind==='heartbeat').map(e=>e.at);
- let startIdx=-1;
- for(let i=0;i<beats.length&&beats[i]<=startAt;i++)startIdx=i;
- if(startIdx===-1||startAt-beats[startIdx]>timeoutMs)return 'unknown';
- let prevBeat=beats[startIdx];
- for(let i=startIdx+1;i<beats.length&&beats[i]<=endAt;i++){
-  if(beats[i]-prevBeat>timeoutMs)return 'unknown';
-  prevBeat=beats[i];
+ const activityTimes=[];
+ const liveBeats=[];
+ const runMap=new Map();
+ for(const e of events){
+  if(!Number.isFinite(e?.at))continue;
+  const hasClient=Number.isFinite(e.client_at);
+  const lag=hasClient?e.at-e.client_at:0;
+  const clockSkew=hasClient&&(lag<-MAX_CLOCK_AHEAD_MS||lag>MAX_REPLAY_LAG_MS);
+  const delayed=hasClient&&lag>LIVE_HEARTBEAT_LAG_MS&&lag<=MAX_REPLAY_LAG_MS;
+  const effAt=hasClient&&!clockSkew?e.client_at:e.at;
+  if(clockSkew){
+   discontinuities.push(e.at);
+   if(lag<-MAX_CLOCK_AHEAD_MS)discontinuities.push(e.client_at);
+  }else if(delayed){
+   discontinuities.push(e.client_at);
+  }
+  if(e.kind==='heartbeat'){
+   if(e.generating===1)activityTimes.push(effAt);
+   if(!clockSkew&&!delayed&&(e.generating===0||e.generating===1)){
+    liveBeats.push({t:effAt,generating:e.generating});
+   }
+  }else if(e.kind==='gen_start'||e.kind==='gen_end'||e.kind==='gen_cancel'){
+   activityTimes.push(effAt);
+   if(e.run_id){
+    const r=runMap.get(e.run_id)??{start:null,finish:null};
+    if(e.kind==='gen_start')r.start=r.start===null?effAt:Math.min(r.start,effAt);
+    else r.finish=r.finish===null?effAt:Math.max(r.finish,effAt);
+    runMap.set(e.run_id,r);
+   }
+  }
  }
- if(endAt-prevBeat>timeoutMs)return 'unknown';
- const runs=new Map();
- for(const e of sorted){
-  if(e.at>startAt&&e.at<=endAt&&(e.kind!=='heartbeat'||e.generating===1))return 'web_active';
-  if(!e.run_id)continue;
-  const r=runs.get(e.run_id)??{start:null,finish:null};
-  if(e.kind==='gen_start')r.start=r.start===null?e.at:Math.min(r.start,e.at);
-  else if(e.kind==='gen_end'||e.kind==='gen_cancel')r.finish=r.finish===null?e.at:Math.max(r.finish,e.at);
-  runs.set(e.run_id,r);
+ discontinuities.sort((a,b)=>a-b);
+ activityTimes.sort((a,b)=>a-b);
+ liveBeats.sort((a,b)=>a.t-b.t);
+ const liveIdleTimes=liveBeats.filter(b=>b.generating===0).map(b=>b.t);
+ const runs=[];
+ for(const r of runMap.values()){
+  if(r.start===null)continue;
+  let supersededAt=null;
+  if(r.finish===null){
+   const idx=upperBound(liveIdleTimes,r.start);
+   if(idx<liveIdleTimes.length)supersededAt=liveIdleTimes[idx];
+  }
+  runs.push({start:r.start,finish:r.finish,supersededAt});
  }
- for(const r of runs.values()){
-  if(r.start!==null&&r.start<=startAt&&r.finish!==null&&r.finish>startAt)return 'web_active';
- }
- return 'web_idle';
+ runs.sort((a,b)=>a.start-b.start);
+ const hasInRange=(arr,loExclusive,hiInclusive)=>{
+  const idx=upperBound(arr,loExclusive);
+  return idx<arr.length&&arr[idx]<=hiInclusive;
+ };
+ const lastAtOrBefore=(arr,target,pick=x=>x)=>{
+  const idx=upperBound(arr,target,pick)-1;
+  return idx>=0?arr[idx]:null;
+ };
+ return {
+  classify(startAt,endAt){
+   if(!Number.isFinite(startAt)||!Number.isFinite(endAt)||endAt<=startAt)return null;
+   if(hasInRange(activityTimes,startAt,endAt))return 'web_active';
+   const lastDisc=lastAtOrBefore(discontinuities,startAt);
+   const lastBeatIdx=upperBound(liveBeats,startAt,b=>b.t)-1;
+   const lastBeat=lastBeatIdx>=0?liveBeats[lastBeatIdx]:null;
+   const beatValid=Boolean(lastBeat&&(lastDisc===null||lastBeat.t>=lastDisc)&&startAt-lastBeat.t<=timeoutMs);
+   if(beatValid&&lastBeat.generating===1)return 'web_active';
+   let hasUnresolvedRun=false;
+   for(const r of runs){
+    if(r.start>startAt)break;
+    if(r.finish!==null){
+     if(r.finish>startAt)return 'web_active';
+     continue;
+    }
+    if(r.supersededAt!==null&&r.supersededAt<=startAt)continue;
+    const discAfterStart=hasInRange(discontinuities,r.start,startAt);
+    if(!discAfterStart&&startAt-r.start<=timeoutMs)return 'web_active';
+    hasUnresolvedRun=true;
+   }
+   if(hasUnresolvedRun)return 'unknown';
+   if(hasInRange(discontinuities,startAt,endAt))return 'unknown';
+   if(!beatValid||lastBeat.generating!==0)return 'unknown';
+   let prevT=lastBeat.t;
+   for(let i=lastBeatIdx+1;i<liveBeats.length&&liveBeats[i].t<=endAt;i++){
+    const b=liveBeats[i];
+    if(b.t-prevT>timeoutMs||b.generating!==0)return 'unknown';
+    prevT=b.t;
+   }
+   if(endAt-prevT>timeoutMs)return 'unknown';
+   return 'web_idle';
+  }
+ };
+}
+export function classifyWebInterval(startAt,endAt,events,healthEvents=[],timeoutMs=HEARTBEAT_TIMEOUT_MS){
+ return createWebClassifier(events,healthEvents,timeoutMs).classify(startAt,endAt);
 }
 function processLine(db,row,s,id,pos,cut){
  const {payload:p,type}=row;
@@ -232,10 +311,11 @@ export function exportData(db,dir){
  }
  const webEvents=db.prepare('select * from web_events order by at,event_id').all();
  const healthEvents=db.prepare("select at,kind from health where kind in ('clock_gap','stop','previous_exit_unclean') order by at").all();
+ const webClassifier=createWebClassifier(webEvents,healthEvents);
  const last=new Map();
  const rows=db.prepare('select * from samples order by at,source,minutes').all().map(s=>{
   const key=s.minutes,prev=last.get(key),quality=classify(prev,s);last.set(key,s);
-  const web_status=prev&&prev.at<s.at?classifyWebInterval(prev.at,s.at,webEvents,healthEvents):null;
+  const web_status=prev&&prev.at<s.at?webClassifier.classify(prev.at,s.at):null;
   return {...s,utc:new Date(s.at).toISOString(),reset_utc:s.reset?new Date(s.reset*1000).toISOString():null,left:100-s.used,quality,delta_pp:quality==='same_window'?s.used-prev.used:null,web_status};
  });
  save('windows',['utc','source','plan','minutes','used','left','reset_utc','quality','delta_pp','web_status'],rows);

@@ -18,14 +18,40 @@
   }
  });
 
+ let running=false;
  let checkTimer=null;
+ let pingInterval=null;
  const scheduleCheck=()=>{
-  if(checkTimer!==null)return;
+  if(!running||checkTimer!==null)return;
   checkTimer=setTimeout(()=>{
    checkTimer=null;
-   detector.observe(hasStopButton());
+   if(running)detector.observe(hasStopButton());
   },100);
  };
+
+ const observer=new MutationObserver(scheduleCheck);
+
+ function start(){
+  if(running)return;
+  running=true;
+  if(document.documentElement){
+   observer.observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['data-testid','aria-label']});
+  }
+  detector.observe(hasStopButton());
+  send({type:'tab_ping',tabKey,generating:detector.isGenerating()});
+  pingInterval=setInterval(()=>{
+   detector.observe(hasStopButton());
+   send({type:'tab_ping',tabKey,generating:detector.isGenerating()});
+  },45000);
+ }
+
+ function stop(){
+  if(!running)return;
+  running=false;
+  if(pingInterval!==null){clearInterval(pingInterval);pingInterval=null}
+  if(checkTimer!==null){clearTimeout(checkTimer);checkTimer=null}
+  observer.disconnect();
+ }
 
  document.addEventListener('click',e=>{
   const target=e.target;
@@ -34,24 +60,16 @@
   }
  },true);
 
- const observer=new MutationObserver(scheduleCheck);
- if(document.documentElement){
-  observer.observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['data-testid','aria-label']});
- }
-
- detector.observe(hasStopButton());
- send({type:'tab_ping',tabKey,generating:detector.isGenerating()});
-
- const pingInterval=setInterval(()=>{
-  detector.observe(hasStopButton());
-  send({type:'tab_ping',tabKey,generating:detector.isGenerating()});
- },45000);
-
- window.addEventListener('pagehide',()=>{
-  clearInterval(pingInterval);
-  if(checkTimer!==null)clearTimeout(checkTimer);
-  observer.disconnect();
-  detector.dispose();
+ window.addEventListener('pagehide',e=>{
+  stop();
+  if(e?.persisted)detector.reset();
+  else detector.dispose();
   send({type:'tab_bye',tabKey});
  });
+
+ window.addEventListener('pageshow',e=>{
+  if(e?.persisted||!running)start();
+ });
+
+ start();
 })();

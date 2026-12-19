@@ -2,21 +2,27 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import {fileURLToPath} from 'node:url';
-import {open,sample,transaction,scan,exportData,day,HEARTBEAT_TIMEOUT_MS} from './store.mjs';
+import {open,sample,transaction,readTransaction,scan,exportData,day,HEARTBEAT_TIMEOUT_MS} from './store.mjs';
 import {Client} from './client.mjs';
-import {storage} from './profiles.mjs';
+import {storage,acquireLock,isControlLive} from './profiles.mjs';
 import {createBridge,ensureToken,parseWebPort,TOKEN_FILE} from './bridge.mjs';
+import {enableAutoStart,disableAutoStart,queryAutoStart} from './autostart.mjs';
 const base=path.dirname(fileURLToPath(import.meta.url));
+const rawArgs=process.argv.slice(2),positional=[];
+for(let i=0;i<rawArgs.length;i++){
+ const a=rawArgs[i];
+ if(a==='--codex-home'&&i+1<rawArgs.length){process.env.CODEX_HOME=rawArgs[++i];continue}
+ if(a==='--cli'&&i+1<rawArgs.length){process.env.TRACKER_CLI=rawArgs[++i];continue}
+ if(a==='--web-port'&&i+1<rawArgs.length){process.env.TRACKER_WEB_PORT=rawArgs[++i];continue}
+ positional.push(a);
+}
 const {folder,root}=storage(base,os.homedir(),process.env.CODEX_HOME);
 fs.mkdirSync(folder,{recursive:true});
 process.chdir(folder);
-const db=open('tracker.sqlite'), cmd=process.argv[2]??'status';
+const db=open('tracker.sqlite'), cmd=positional[0]??'status';
 const now=()=>Date.now(), minute=60000;
 const ctl=()=>db.prepare('select * from control where id=1').get();
-function live(c){
- if(!c)return false;
- try{process.kill(c.pid,0);return true}catch(e){return e.code!=='ESRCH'}
-}
+const live=(c,maxAgeMs=120000)=>isControlLive(c,{nowMs:now(),maxAgeMs});
 function event(kind){db.prepare('insert into health values(?,?)').run(now(),kind)}
 function ingest(){
  const cut=now()-30*day;
@@ -31,9 +37,9 @@ function ingest(){
 function status(){
  console.log('数据目录',folder);
  if(db.prepare("SELECT kind FROM health WHERE kind IN ('cli_missing','read_ok') ORDER BY at DESC LIMIT 1").get()?.kind==='cli_missing')console.log('未找到 Codex，请设置 TRACKER_CLI 为官方 codex.exe 的绝对路径，再重启监测器。');
- const c=ctl();
- console.log('服务',live(c)?(c.stop?'停止中':now()-c.beat>90000?'心跳延迟':'运行中'):'已停止',c?'PID '+c.pid+'  心跳 '+new Date(c.beat).toLocaleString():'');
- if(live(c))console.log('下次账户查询',c.next?new Date(c.next).toLocaleString():'等待登录或重启');
+ const c=ctl(),running=live(c,null);
+ console.log('服务',running?(c.stop?'停止中':now()-c.beat>90000?'心跳延迟':'运行中'):'已停止',c?'PID '+c.pid+'  心跳 '+new Date(c.beat).toLocaleString():'');
+ if(running)console.log('下次账户查询',c.next?new Date(c.next).toLocaleString():'等待登录或重启');
  for(const m of [300,10080]){
   const w=db.prepare('select * from samples where minutes=? order by at desc limit 1').get(m);
   if(w)console.log(m===300?'5 小时':'周额度',100-w.used+'% 剩余','观测',new Date(w.at).toLocaleString(),'重置',w.reset?new Date(w.reset*1000).toLocaleString():'未知',w.source.split(':')[0]);
@@ -45,13 +51,21 @@ function status(){
 }
 async function run(){
  const webPort=parseWebPort();
+ let lock;
+ try{
+  lock=await acquireLock(folder);
+ }catch(e){
+  if(e?.code==='EACCES')throw Error('单实例锁权限不足，无法启动采集器。');
+  throw e;
+ }
+ if(!lock){console.log('Already running');return}
  const owned=transaction(db,()=>{
   const old=ctl();if(live(old))return false;
   if(old)event('previous_exit_unclean');
   db.prepare('insert or replace into control values(1,?,?,0,?)').run(process.pid,now(),now());
   return true;
  });
- if(!owned){console.log('Already running');return}
+ if(!owned){await lock.close();console.log('Already running');return}
  const client=new Client();
  let bridge=null;
  let stop=false,last=now(),next=0,nextScan=0,failures=0,lastPoll=0;
@@ -104,6 +118,7 @@ async function run(){
  }finally{
   if(bridge)await bridge.close();
   client.close();event('stop');db.prepare('delete from control where pid=?').run(process.pid);
+  await lock.close();
  }
 }
 try{
@@ -114,10 +129,10 @@ try{
   case 'import':console.log(ingest());status();break;
   case 'export':{
    const dir='exports/'+new Date().toISOString().replace(/[:.]/g,'-');
-   transaction(db,()=>exportData(db,dir));console.log(path.resolve(dir));break;
+   readTransaction(db,()=>exportData(db,dir));console.log(path.resolve(dir));break;
   }
   case 'web-token':{
-   const rotate=process.argv[3]==='rotate';
+   const rotate=positional[1]==='rotate';
    const port=parseWebPort();
    const token=ensureToken(TOKEN_FILE,{rotate});
    console.log('数据目录',folder);
@@ -126,6 +141,30 @@ try{
    console.log(rotate?'已重新生成密钥，请重启监测器并同步更新浏览器插件。':'仅限本机浏览器插件填写，请勿分享此密钥。');
    break;
   }
-  default:throw Error('Use run | stop | status | import | export | web-token');
+  case 'autostart':{
+   const action=positional[1]??'status';
+   if(action==='enable'){
+    const info=enableAutoStart({base});
+    console.log('开机自启已开启（任务名：'+info.name+'，登录后延迟 '+info.delay+' 静默启动，不弹黑框，无需管理员权限）。');
+    console.log('下次重启电脑自动生效；如果现在尚未运行，可双击 Start.cmd 立即启动。');
+   }else if(action==='disable'){
+    const info=disableAutoStart({base});
+    console.log(info.removed?'已关闭开机自启（已删除任务：'+info.name+'）。':'当前未开启开机自启（未找到任务：'+info.name+'）。');
+   }else if(action==='status'){
+    const info=queryAutoStart({base});
+    const label={
+     enabled:'已开启（任务名：'+info.name+'）',
+     disabled:'已注册但处于禁用状态（任务名：'+info.name+'）',
+     not_found:'未开启',
+     access_denied:'查询权限不足（无法确认任务状态）',
+     error:'查询失败：'+(info.error||'未知错误')
+    }[info.state]||'未知';
+    console.log('开机自启',label);
+   }else{
+    throw Error('Use autostart enable | disable | status');
+   }
+   break;
+  }
+  default:throw Error('Use run | stop | status | import | export | web-token | autostart');
  }
 }finally{db.close()}

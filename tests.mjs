@@ -5,6 +5,7 @@ import {zstdCompressSync} from 'node:zlib';
 import {DatabaseSync} from 'node:sqlite';
 import {open,scan,classify,sample,exportData,readTransaction,SCHEMA_VERSION,validateWebEvent,recordWebEvent,classifyWebInterval,createWebClassifier} from './store.mjs';
 import vm from 'node:vm';
+import {planSpeeds,fillSpeeds} from './repair-speed.mjs';
 import {createBridge,ensureToken,parseWebPort} from './bridge.mjs';
 import {normalizeConfig,configChanged,pruneTabs,enqueueEvents,enqueueBounded,buildHeartbeat} from './extension/logic.js';
 const db=open(':memory:');
@@ -1334,7 +1335,7 @@ test('3B-1 per-model uniform weighted tokens, pure-desktop split, and no cross-s
   addUsage(w3.periods[0].starts_at+2000,1000,0,'gpt-6.2-astra'); // 1050
 
   const report=analyzeDatabase(file);
-  assert.equal(report.rules,'3B.1');
+  assert.equal(report.rules,'3B.1.1');
   const [x1,x2,x3]=report.windows;
   // W1: pure gpt-6.2-sol
   assert.equal(x1.row.model_mix,'pure');
@@ -1383,6 +1384,79 @@ test('3B-1 per-model uniform weighted tokens, pure-desktop split, and no cross-s
   assert.equal(stats['gpt-6.2-astra'].eligible,0);
   assert.equal(stats['gpt-6.2-astra'].rate,null);
   assert.match(elements.modelRows.innerHTML,/gpt-6\.2-sol/);
+ }finally{d.close()}
+});
+
+test('speed settings before or after context, replay cutoff, conflicts and thread isolation',()=>{
+ const root=path.join(dir,'repair','sessions');
+ fs.mkdirSync(root,{recursive:true});
+ const id='11111111-1111-1111-1111-111111111111';
+ const f=path.join(root,'rollout-'+id+'.jsonl');
+ const log=(type,payload)=>fs.appendFileSync(f,JSON.stringify({timestamp:new Date().toISOString(),type,payload})+'\n');
+ const evt=type=>log('event_msg',{type});
+ const model='gpt-6.3-astra',effort='medium';
+ const ctx=service_tier=>log('turn_context',{model,effort,service_tier});
+ const set=(service_tier,thread_id=id)=>log('event_msg',{type:'thread_settings_applied',thread_id,
+  thread_settings:{model,reasoning_effort:effort,service_tier,cwd:'NEVER_STORE'}});
+ const tick=n=>log('event_msg',token(usage(n,0,0,0)).payload);
+ const d=open(':memory:');
+ try{
+  set('default');evt('task_started');ctx();tick(1);
+  assert.equal(scan(d,root).errors,0);
+  assert.equal(d.prepare('SELECT speed FROM usage').get().speed,'default');
+  const state=JSON.parse(d.prepare('SELECT state FROM cursors').get().state);
+  assert.ok(!JSON.stringify(state).includes('NEVER_STORE')&&!JSON.stringify(state).includes(id));
+  delete state.setting;delete state.hasContext;
+  d.prepare('UPDATE cursors SET state=?').run(JSON.stringify(state));
+  d.exec('UPDATE usage SET speed=NULL');
+  tick(2);
+  const plan=planSpeeds(d,root);
+  assert.equal(plan.rows.length,1);
+  assert.equal(plan.cursors.length,1);
+  assert.equal(fillSpeeds(d,plan),1);
+  assert.equal(fillSpeeds(d,plan),0);
+  evt('task_complete');evt('task_started');ctx();set('fast');tick(3);
+  evt('task_started');ctx();tick(4);
+  set('ultrafast','other');tick(5);
+  ctx('default');set('fast');tick(6);
+  evt('task_complete');ctx('ultrafast');tick(7);
+  assert.equal(scan(d,root).errors,0);
+  assert.deepEqual(d.prepare('SELECT speed FROM usage ORDER BY position').all().map(r=>r.speed),
+    ['default','default','fast',null,null,null,'ultrafast']);
+  d.exec("UPDATE usage SET speed=NULL,input=999 WHERE speed='fast'");
+  assert.equal(planSpeeds(d,root).rows.length,0);
+ }finally{d.close()}
+});
+
+test('model cap excludes conflicts even in review mode and tolerates small rounding only',()=>{
+ const {folder,file,d,addUsage}=reportFixture('cap');
+ try{
+  const h=exampleHistory(),p=h.periods[0];
+  addUsage(hTime-20000);
+  const check=(desktop,model)=>{
+   h.observed_at++;
+   p.used_basis_points=desktop;
+   p.breakdowns.surface.rows[0].basis_points=desktop;
+   p.breakdowns.model={state:'present',rows:[{key:'gpt-6.3-astra',basis_points:model},
+    {key:'gpt-6.2-sol',basis_points:desktop-model}]};
+   recordHistory(d,h);
+   return analyzeDatabase(file).windows[0].row;
+  };
+  assert.equal(check(1000,999.3).model_conflict,null);
+  assert.ok(check(1,0.5).model_conflict);
+  const r=check(1000,200);
+  assert.equal(r.bucket,'review');
+  assert.match(r.model_conflict,/超出/);
+  assert.equal(r.fixed_pp_per_unit,null);
+  assert.equal(r.api_pp_per_usd,null);
+  const html=fs.readFileSync(generateReport(folder),'utf8');
+  const js=html.split('<script>')[1].split('</script>')[0];
+  const eligible=vm.runInNewContext(js.slice(js.indexOf('const baseEligible='),js.indexOf('function dailyTotals'))+';baseEligible');
+  assert.equal(eligible({...r,breaks:1},'review'),false);
+  h.observed_at++;
+  p.breakdowns.model={state:'missing',rows:[]};
+  recordHistory(d,h);
+  assert.match(analyzeDatabase(file).windows[0].row.model_conflict,/不可核验/);
  }finally{d.close()}
 });
 

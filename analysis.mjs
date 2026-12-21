@@ -3,7 +3,7 @@ import {readTransaction,createWebClassifier,SCHEMA_VERSION} from './store.mjs';
 import {officialWindows} from './official.mjs';
 import {dimensions} from './extension/history-schema.mjs';
 
-export const RULES='3B.1';
+export const RULES='3B.1.1';
 const minute=60000;
 const sum=(rows,fn)=>rows.reduce((v,r)=>v+fn(r),0);
 const total=(rows,fn)=>rows.length&&rows.every(r=>Number.isFinite(fn(r)))?sum(rows,fn):null;
@@ -62,10 +62,33 @@ function summarize(rows){
  };
 }
 
+// Official model totals include all surfaces. They bound a desktop attribution
+// but cannot identify its exact intersection with any other surface.
+function checkModel(r,models,work){
+ if(!(r.desktop_pp>0)||!r.events)return null;
+ if(r.model_mix!=='pure'&&!(r.model_mix==='mixed'&&r.pure_desktop))return null;
+ if(r.model_state!=='present'||r.model_gap_bp==null)return '模型明细不可核验';
+ if(Math.abs(r.model_gap_bp)>0.01)return '模型合计偏差';
+ const totals=new Map(models);
+ if(r.model_mix==='mixed'){
+  const local=new Set(work.filter(([,w])=>w>0).map(([m])=>m));
+  if([...local].some(m=>!(totals.get(m)>0))||models.some(([m,bp])=>bp>0&&!local.has(m)))
+   return '纯桌面模型集合不符';
+  return null;
+ }
+ const bp=totals.get(r.primary_model);
+ if(bp==null)return '官方未列本机模型';
+ const desktop=r.desktop_pp*100;
+ // At most 1 basis point and 1% of the desktop amount, whichever is smaller.
+ if(desktop-bp>Math.min(1,desktop*0.01)+1e-9)return '桌面扣点超出官方模型总量';
+ return null;
+}
+
 function grade(r){
  const review=[],display=[],colGaps=[],metaNotes=[];
  if(r.overlap_review)review.push('窗口重叠');
  if(r.reset_review)review.push('重置时间不符');
+ if(r.model_conflict)review.push(r.model_conflict);
  if(r.surface_gap_bp!=null&&Math.abs(r.surface_gap_bp)>0.01)review.push('来源合计偏差');
  if(r.surface_state==='invalid')review.push('来源格式异常');
  if(r.breaks)review.push('采集或日志中断');
@@ -132,8 +155,9 @@ function prepare(db){
   const local=nearby.filter(x=>x.at>=a&&x.at<b);
   const {summary,model_work}=summarize(local);
   Object.assign(r,summary);
-  r.fixed_pp_per_unit=ratio(r.desktop_pp,r.fixed_work);
-  r.api_pp_per_usd=ratio(r.desktop_pp,r.api_usd);
+  r.model_conflict=checkModel(r,breakdown.model,model_work);
+  r.fixed_pp_per_unit=r.model_conflict?null:ratio(r.desktop_pp,r.fixed_work);
+  r.api_pp_per_usd=r.model_conflict?null:ratio(r.desktop_pp,r.api_usd);
   const inner=local.filter(x=>x.at>=a+tolerance&&x.at<b-tolerance);
   r.edge_events=r.boundary_tolerance_seconds==null?null:nearby.length-inner.length;
   r.inner_work=r.edge_events==null?null:inner.length?total(inner,flat):local.length?0:null;

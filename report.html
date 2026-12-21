@@ -186,7 +186,7 @@ const weighted=r=>r.weighted_tokens!=null?r.weighted_tokens:r.fixed_work==null?n
 const tokens=n=>n==null?'—':n>=10000?num(n/10000,2)+' 万':num(n,2);
 const baseEligible=(r,mode)=>{
  if(!r.closed||r.accounting_complete!==1||r.used_basis_points==null||r.desktop_pp==null||
-    r.overlap_review||r.reset_review||r.surface_state!=='present'||Math.abs(r.surface_gap_bp)>0.01)return false;
+    r.overlap_review||r.reset_review||r.model_conflict||r.surface_state!=='present'||Math.abs(r.surface_gap_bp)>0.01)return false;
  return r.bucket==='candidate'||(mode!=='candidate'&&r.bucket==='explore')||
   (mode==='review'&&r.bucket==='review'&&r.breaks>0);
 };
@@ -266,7 +266,7 @@ function compare(){
  $('compare').hidden=period!==300;
  if(period!==300)return;
  const rows=items.map(x=>x.row).filter(r=>r.closed&&r.accounting_complete===1&&r.used_basis_points!=null&&
-  r.desktop_pp!=null&&r.fixed_work>0&&r.api_usd>0&&!r.overlap_review&&!r.reset_review);
+  r.desktop_pp!=null&&r.fixed_work>0&&r.api_usd>0&&!r.overlap_review&&!r.reset_review&&!r.model_conflict);
  const groups=[false,true].map(long=>{
   const subset=rows.filter(r=>!!r.long_events===long);
   const sum=k=>subset.reduce((n,r)=>n+r[k],0);
@@ -379,7 +379,7 @@ function choose(id){
  ${pair('输入（含缓存）',num(r.input))}${pair('其中缓存',num(r.cached))}${pair('输出（含推理）',num(r.output))}${pair('其中推理',num(r.reasoning))}
  ${pair('长上下文工作量占比',r.long_share==null?'—':pct(100*r.long_share))}
  ${pair('加权 Token · 统一基础权重',tokens(weighted(r)))}
- ${pair('每 1% 桌面额度获得的加权 Token',r.model_mix==='mixed'?'多模型混合见上表':tokens(r.desktop_pp>0&&weighted(r)!=null?weighted(r)/r.desktop_pp:null))}
+ ${pair('每 1% 桌面额度获得的加权 Token',r.model_conflict?'待复核':r.model_mix==='mixed'?'多模型混合见上表':tokens(r.desktop_pp>0&&weighted(r)!=null?weighted(r)/r.desktop_pp:null))}
  ${mwHtml}
  <div class="block"><h3>两种工作量口径（纯 6.3 Astra 对照）</h3>
  ${pair('固定权重 · 不加价',num(r.fixed_work,4))}${pair('API 等效成本',r.api_usd==null?'—':'$'+num(r.api_usd,4))}

@@ -246,12 +246,35 @@ export function createWebClassifier(events,healthEvents=[],timeoutMs=HEARTBEAT_T
 export function classifyWebInterval(startAt,endAt,events,healthEvents=[],timeoutMs=HEARTBEAT_TIMEOUT_MS){
  return createWebClassifier(events,healthEvents,timeoutMs).classify(startAt,endAt);
 }
-function processLine(db,row,s,id,pos,cut){
+const tiers=new Set(['default','standard','fast','priority','ultrafast','auto','flex']);
+const tier=x=>tiers.has(x)?x:null;
+function processLine(db,row,s,id,pos,cut,thread){
  const {payload:p,type}=row;
  if(!p)return;
- if(type==='session_meta')s.version=safe(p.cli_version);
+ if(type==='session_meta'){
+  s.version=safe(p.cli_version);
+  s.setting=null;s.speed=null;s.hasContext=false;
+  return;
+ }
+ if(type==='event_msg'){
+  if(p.type==='thread_settings_applied'){
+   const t=p.thread_settings,at=Date.parse(row.timestamp);
+   // A rollout may contain inherited metadata. Only trust its own thread.
+   s.setting=thread&&p.thread_id===thread&&Number.isFinite(at)&&t
+    ?{model:safe(t.model),effort:safe(t.reasoning_effort),tier:tier(t.service_tier),at}
+    :null;
+   return;
+  }
+  if(['task_started','task_complete','turn_aborted'].includes(p.type)){
+   if(p.type!=='task_started'||s.hasContext)s.setting=null;
+   s.speed=null;s.hasContext=false;
+   return;
+  }
+ }
  if(type==='turn_context'){
-  s.model=safe(p.model);s.effort=safe(p.effort);s.speed=safe(p.service_tier);return;
+  s.model=safe(p.model);s.effort=safe(p.effort);s.speed=tier(p.service_tier);
+  s.hasContext=true;
+  return;
  }
  if(type!=='event_msg'||p.type!=='token_count')return;
  const at=Date.parse(row.timestamp), r=p.rate_limits;
@@ -270,9 +293,12 @@ function processLine(db,row,s,id,pos,cut){
  const d=a.map((x,i)=>x===null?null:old?(old[i]===null?null:x-old[i]):x);
  if(!d[0]&&!d[2])return;
  if(d[1]>d[0]||d[3]>d[2]||d.some(n=>n<0)){db.prepare("INSERT INTO health VALUES(?,'invalid_delta')").run(at);return}
- db.prepare('INSERT OR REPLACE INTO usage VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(at,id,pos,s.model??null,s.effort??null,s.speed??null,s.version??null,p.info.model_context_window??null,...d,p.info.last_token_usage && (p.info.last_token_usage.input_tokens!==d[0]||p.info.last_token_usage.output_tokens!==d[2])?'aggregate':old?'delta':'initial');
+ const t=s.setting;
+ const applied=s.hasContext&&t&&t.at<=at&&t.model&&t.model===s.model&&t.effort===s.effort?t.tier:null;
+ const speed=s.speed&&applied&&s.speed!==applied?null:s.speed??applied;
+ db.prepare('INSERT OR REPLACE INTO usage VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(at,id,pos,s.model??null,s.effort??null,speed,s.version??null,p.info.model_context_window??null,...d,p.info.last_token_usage && (p.info.last_token_usage.input_tokens!==d[0]||p.info.last_token_usage.output_tokens!==d[2])?'aggregate':old?'delta':'initial');
 }
-export function scan(db,root,cut=Date.now()-30*day){
+export function scan(db,root,cut=Date.now()-30*day,replayOffsets=null){
  let changed=0,errors=0;
  function walk(dir){
   for(const e of fs.readdirSync(dir,{withFileTypes:true})){
@@ -284,10 +310,12 @@ export function scan(db,root,cut=Date.now()-30*day){
    try{
     const st=fs.statSync(file);if(st.mtimeMs<cut)continue;
     const id=createHash('sha256').update(e.name.replace(/\.zst$/,'')).digest('hex').slice(0,24);
+    const thread=e.name.match(/([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\.jsonl(?:\.zst)?$/i)?.[1];
     const cur=db.prepare('SELECT * FROM cursors WHERE session=?').get(id);
     if(cur?.mtime===st.mtimeMs&&(zipped||cur.offset===st.size))continue;
     const raw=zipped?zstdDecompressSync(fs.readFileSync(file),{maxOutputLength:512*1024*1024}):null;
-    const size=raw?.length??st.size;
+    // Historical replay stops at the saved cursor, even for an active rollout.
+    const size=Math.min(raw?.length??st.size,replayOffsets?.get(id)??Infinity);
     const restart= !cur||cur.offset>size||(cur.offset===size&&st.mtimeMs!==cur.mtime);
     let pos=restart?0:cur.offset,s=restart?{}:JSON.parse(cur.state);
     const fd=fs.openSync(file,'r');
@@ -303,9 +331,11 @@ export function scan(db,root,cut=Date.now()-30*day){
        while((end=block.indexOf(10,start))!==-1){
         const line=block.subarray(start,end);
         const atPos=pos;pos+=end-start+1;start=end+1;
-        if(!line.includes('"token_count"')&&!line.includes('"turn_context"')&&!line.includes('"session_meta"'))continue;
+        if(!line.includes('"token_count"')&&!line.includes('"turn_context"')&&!line.includes('"session_meta"')&&
+           !line.includes('"thread_settings_applied"')&&!line.includes('"task_started"')&&
+           !line.includes('"task_complete"')&&!line.includes('"turn_aborted"'))continue;
         let row;try{row=JSON.parse(line.toString())}catch{errors++;continue}
-        processLine(db,row,s,id,atPos,cut);
+        processLine(db,row,s,id,atPos,cut,thread);
        }
        tail=block.subarray(start);
       }

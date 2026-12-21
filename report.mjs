@@ -10,7 +10,7 @@ import {analyzeDatabase} from './analysis.mjs';
 const fields=(`rules snapshot_id window_minutes starts_at ends_at analyzed_until data_as_of observed_at received_at
  coverage_start coverage_complete approximate boundary_tolerance_seconds accounting_complete closed revisions
  used_basis_points used_percent desktop_pp unknown_pp pure_desktop surface_state model_state turn_trigger_state thread_source_state
- surface_gap_bp model_gap_bp turn_trigger_gap_bp thread_source_gap_bp overlap_review reset_review
+ surface_gap_bp model_gap_bp turn_trigger_gap_bp thread_source_gap_bp overlap_review reset_review model_conflict
  events models model_mix primary_model primary_model_share weighted_tokens efforts speeds input cached uncached output reasoning cache_share long_events long_share initial aggregate
  cache_write_missing unpriced price_version api_usd fixed_work fixed_pp_per_unit api_pp_per_usd edge_events inner_work outer_work
  rpc_count rpc_max_gap_min web_status web_coverage breaks bucket primary_reason reasons collection_gaps metadata_notes

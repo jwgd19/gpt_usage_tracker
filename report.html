@@ -68,6 +68,16 @@ button:hover,select:hover{border-color:var(--sea)}button:focus-visible,select:fo
 .footnote{margin-top:8px}
 .scroll{overflow:auto;margin-top:14px}
 #daily .scroll{max-height:360px}
+.plots{display:grid;grid-template-columns:1.2fr 1fr;gap:20px;margin-top:18px}
+.plots>div{min-width:0;background:#f7fafb;padding:14px;border-radius:12px}
+.plots svg{width:100%;display:block;overflow:visible}
+.plots text{fill:var(--sub);font-size:12px}
+.plots [data-id]{cursor:pointer;stroke:white;stroke-width:1.5}
+.plots [data-id]:hover,.plots [data-id]:focus{stroke:var(--ink);stroke-width:3}
+.plots .legend{margin:6px 0;font-size:12px}
+.breakdown{display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:8px 20px;margin-top:12px}
+.breakdown b{font-size:16px;color:var(--ink)}
+@media(max-width:900px){.plots{grid-template-columns:1fr}}
 #daily th{position:sticky;top:0}
 #daily tbody tr,#models tbody tr{cursor:default}
 #daily td:nth-child(4),#models td:nth-child(5){color:var(--sea);font-weight:650}
@@ -103,11 +113,18 @@ footer{margin:18px 0}
 <select id="dim" aria-label="拆分方式"><option value="surface">使用端</option><option value="model">模型</option><option value="turn_trigger">发起方式</option><option value="thread_source">会话来源</option></select>
 <select id="range" aria-label="窗口范围"><option value="12">最近 12 窗</option><option value="30" selected>最近 30 窗</option><option value="0">全部窗口</option></select></div></div>
 <div id="legend" class="legend"></div><div id="plot"></div><div class="row footnote" id="selection" aria-live="polite"></div>
+<div class="block"><h3>各端消耗与覆盖</h3><div id="sources" class="breakdown sub"></div><p class="textnote" id="coverage"></p></div>
 </section>
 <section class="panel" id="daily">
 <div class="row"><div><h2>每天每 1% 额度能用多少加权 Token</h2><p class="sub" id="dailySummary" aria-live="polite"></p></div>
 <select id="dailyQuality" aria-label="每日加权 Token 样本"><option value="">候选 + 探索</option><option value="review">另含采集中断窗口</option><option value="candidate">仅可比较候选</option></select></div>
-<div class="scroll"><table><thead><tr><th>日期 · 窗口起点</th><th>加权 Token</th><th>桌面端 5h 消耗</th><th>每 1% 获得的加权 Token</th><th>纳入 / 所选窗口</th></tr></thead><tbody id="dailyRows"></tbody></table></div>
+<div class="plots">
+<div><div class="row"><h3>每日趋势</h3><select id="metric" aria-label="每日趋势指标"><option value="rate">每 1% 加权 Token</option><option value="work">加权 Token 总量</option><option value="points">桌面 5h 消耗</option></select></div>
+<div id="trend"></div><p class="sub" id="trendNote"></p></div>
+<div><h3>工作量与桌面扣点</h3><div id="scatter"></div><p class="sub">每点一窗 · 绿色为常规，蓝色含长上下文。方形为候选，圆形为探索，菱形为待复核。点击查看窗口。</p></div>
+</div>
+<p class="textnote">虚线为当日前 7 个本地自然日的总加权 Token ÷ 总桌面扣点。至少有 3 个有效日才显示，沿用样本筛选并查阅所选范围之前的历史。无数据日期留空。偏离仅供观察。</p>
+<div class="scroll"><table><thead><tr><th>日期 · 窗口起点</th><th>加权 Token</th><th>桌面端 5h 消耗</th><th>每 1% 获得的加权 Token</th><th>前 7 日基准</th><th>偏离</th><th>基准天 / 窗</th><th>纳入 / 所选窗口</th></tr></thead><tbody id="dailyRows"></tbody></table></div>
 <p class="textnote">按所选 5 小时窗口的本地开始日归组，跨午夜整窗归入前一天。主表默认仅统计纯 GPT-6.3 Astra 且已结束、记账完整、能配对的窗口，避免混合模型比例干扰趋势；多模型与其他模型见下方分模型表。同日消耗可超过 100%，缺失显示 —。</p>
 <details><summary>如何计算和解读</summary><p>所有模型统一按基础权重折算：加权 Token = 未缓存输入 + 缓存输入 × 0.05 + 输出 × 5（不预先乘以任何推测的模型倍率）。输出包含推理，不叠加长上下文加价。每日效率 = 加权 Token 合计 ÷ 桌面端消耗百分点合计。条形越长，同样额度对应的工作量越多。</p>
 <p>桌面端分项可能包含其他设备。探索样本的采集覆盖有限，待复核窗口仅允许额外纳入因采集中断被标记的样本。数值变化不能单独证明套餐调整。</p></details>
@@ -135,7 +152,7 @@ footer{margin:18px 0}
 <p>每根柱代表一个独立额度窗口，按起点排列，间距不代表时长。柱高为占该窗口限额的百分点。不同维度分别描述同一用量，不能相加；未分解差额和官方 Unknown 分开显示。5 小时与周额度分别核算。</p>
 <p>本机记录按 UTC 起点计入、终点排除，未结束的窗口最多对齐到官方数据截至时间。窗口按长度和起点选取最新修订。采集器快照为账户剩余量的最近观测，不保证实时。网页覆盖为有效心跳覆盖时长占比，不能排除手机、后台任务或漏检。</p>
 <p>固定工作量仅对 GPT-6.3 Astra 计算，每百万未缓存输入、缓存输入、输出按 8、0.4、40 加权。API 等效成本保留现有长上下文规则。输出已含推理。桌面项为代理指标，不能证明全由本机产生。零与缺失分开，未取得的值以 — 表示。</p>
-<p>重叠、重置冲突、来源异常或采集中断优先待复核；缺少必要数据时仅展示；证据不足时用于探索。可比较候选仍需同模型、推理档、速度和覆盖条件复核。没有单次任务归因或套餐变化判定。</p>
+<p>相邻孤立窗口若周期相同、起止均在双方容差内（最多 60 秒）、时长正常、截止不同且未同批出现，按最新截止归并。其他重叠仍需复核。活动段取本机首末增量之间，向两侧扩展至少 150 秒并裁到窗口内。段外停机仍限制候选，日志错误或段内中断需复核。整批历史不完整单独标注，本窗仍需覆盖起点、完整记账、活动段网页覆盖及整窗 RPC 等证据。候选仍需人工复核。</p>
 </details>
 <footer><span id="version"></span><span>本地私有报告 · 含活动时间，请勿直接公开</span></footer>
 </main>
@@ -195,14 +212,15 @@ function dailyTotals(rows,mode){
  for(const r of rows){
   const t=new Date(r.starts_at);
   const date=t.getFullYear()+'/'+time(r.starts_at,false)+' 周'+'日一二三四五六'[t.getDay()];
-  if(!days.has(date))days.set(date,{date,count:0,used:0,work:0,points:0,review:0});
+  const day=Date.UTC(t.getFullYear(),t.getMonth(),t.getDate())/86400000;
+  if(!days.has(date))days.set(date,{date,day,count:0,used:0,work:0,points:0,review:0});
   const d=days.get(date);
   d.count++;
   if(!baseEligible(r,mode)||!(r.fixed_work>0))continue;
   d.used++;d.work+=r.fixed_work*125000;d.points+=r.desktop_pp;
   if(r.bucket==='review')d.review++;
  }
- return Array.from(days.values(),d=>({...d,rate:d.points>0?d.work/d.points:null})).reverse();
+ return Array.from(days.values(),d=>({...d,rate:d.points>0?d.work/d.points:null})).sort((a,b)=>b.day-a.day);
 }
 function modelStats(winItems,mode){
  const map=new Map();
@@ -247,20 +265,103 @@ function modelsPanel(){
   return `<tr><td>${esc(m.model)}</td><td>${m.seen}（${m.eligible}）</td><td>${tokens(m.eligible?m.work:null)}</td><td>${pct(m.eligible?m.points:null,4)}</td><td>${tokens(m.rate)}${m.rate==null?'':meter(100*m.rate/peak,palette[0])}</td><td>${esc(note)}</td></tr>`;
  }).join('')||'<tr><td colspan="6">暂无模型记录</td></tr>';
 }
+function withBaseline(days,history){
+ const index=new Map(history.map(d=>[d.day,d]));
+ return days.map(d=>{
+  let work=0,points=0,n=0,windows=0;
+  for(let i=1;i<=7;i++){
+   const prev=index.get(d.day-i);
+   if(!prev||prev.rate==null)continue;
+   work+=prev.work;points+=prev.points;n++;windows+=prev.used;
+  }
+  const baseline=n>=3&&points>0?work/points:null;
+  return {...d,baseline,n,windows,delta:d.rate!=null&&baseline>0?(d.rate/baseline-1)*100:null};
+ });
+}
+function sourceSummary(){
+ const valid=items.filter(({row:r})=>!r.overlap_review&&r.closed&&r.accounting_complete===1&&
+   r.surface_state==='present'&&r.surface_gap_bp!=null&&Math.abs(r.surface_gap_bp)<=0.01);
+ const sums=new Map();
+ for(const x of valid)for(const [key,value] of x.breakdown.surface){
+  const e=sums.get(key)||{value:0,count:0};
+  e.value+=value/100;e.count++;sums.set(key,e);
+ }
+ const total=[...sums.values()].reduce((n,e)=>n+e.value,0);
+ const shades={desktop_app:palette[0],work_web:palette[1],work_mobile:palette[2]};
+ $('sources').innerHTML=[...sums].sort((a,b)=>b[1].value-a[1].value).map(([k,e])=>
+  `<div>${esc(lab(k))} · ${e.count} 窗<br><b>${pp(e.value,2)}</b>　${pct(total?100*e.value/total:null,1)}${meter(total?100*e.value/total:0,Object.hasOwn(shades,k)?shades[k]:'#94a3af')}</div>`).join('')||'暂无已确认来源分项';
+ const count=f=>items.filter(x=>f(x.row)).length;
+ $('coverage').textContent=`当前范围 · ${valid.length} / ${items.length} 窗可汇总来源，仅计已结束、记账完整、分项对齐且无重叠的窗口。百分比为各端占上述扣点的份额，缺项不补零。归并漂移 ${count(r=>r.shift_ms)} 窗 · 有本机增量 ${count(r=>r.events)} 窗 · 活动段网页覆盖完整 ${count(r=>r.active_web_coverage===1)} 窗 · 候选 ${count(r=>r.bucket==='candidate')} 窗。`;
+}
+const axisText=(x,y,label,anchor='middle')=>`<text x="${x}" y="${y}" text-anchor="${anchor}">${esc(label)}</text>`;
+function graph(id,title,max,fmt,draw,min=0){
+ const el=$(id),w=Math.max(270,el.clientWidth||480),left=w<330?67:83,right=w-25,top=20,bottom=193;
+ const x=f=>left+f*(right-left),y=v=>bottom-(v-min)/(max-min)*(bottom-top);
+ const grid=[0,.25,.5,.75,1].map(f=>min+f*(max-min)).map(v=>`<path d="M${left} ${y(v)} H${right}" stroke="#dce6e9"/>`+
+  axisText(left-9,y(v)+4,fmt(v),'end')).join('');
+ el.innerHTML=`<svg viewBox="0 0 ${w} 232" role="group" aria-label="${title}">${grid}${draw(x,y,w)}</svg>`;
+}
+function trendCharts(days,rows,mode){
+ const metric=$('metric').value||'rate',isRate=metric==='rate',fmt=metric==='points'?v=>pct(v,1):tokens;
+ const series=days.slice().reverse(),present=series.filter(d=>d.used&&d[metric]!=null);
+ const values=present.map(d=>d[metric]);
+ if(isRate)for(const d of series)if(d.baseline!=null)values.push(d.baseline);
+ const peak=Math.max(1,...values);
+ const min=isRate?Math.max(0,Math.floor(Math.min(...values,peak)*.97)):0;
+ const max=Math.ceil(peak*(isRate?1.03:1)/4)*4;
+ $('trendNote').textContent=`${present.length} 个有效日 · ${present.reduce((n,d)=>n+d.used,0)} 窗 · ${isRate?'实点为每日效率，虚线为前 7 日基准':'柱高为所选窗口当日合计'}`;
+ if(!present.length)$('trend').innerHTML='<div class="empty">当前筛选没有有效日</div>';
+ else graph('trend','每日统计',max,fmt,(x,y,w)=>{
+  const start=series[0].day,len=series.at(-1).day-start+1;
+  const pos=d=>x((d.day-start+.5)/len);
+  const step=Math.ceil(len/Math.max(2,Math.floor((w-100)/54)));
+  const cap=Math.min(23,(x(1)-x(0))*.6/len);
+  let svg='';
+  for(let i=0;i<len;i+=step)svg+=axisText(x((i+.5)/len),215,new Date((start+i)*86400000).toISOString().slice(5,10));
+  for(const [i,d] of series.entries()){
+   const last=series[i-1],adjacent=last&&last.day===d.day-1;
+   if(isRate&&d.baseline!=null){
+    if(adjacent&&last.baseline!=null)svg+=`<path d="M${pos(last)} ${y(last.baseline)} L${pos(d)} ${y(d.baseline)}" stroke="#a56521" stroke-width="2" stroke-dasharray="4 4"/>`;
+    svg+=`<circle cx="${pos(d)}" cy="${y(d.baseline)}" r="3" fill="#a56521"><title>${d.date} · 前 7 日 ${tokens(d.baseline)} · ${d.n} 天 ${d.windows} 窗</title></circle>`;
+   }
+   if(!d.used||d[metric]==null)continue;
+   const title=`<title>${d.date} · ${fmt(d[metric])} · ${d.used} 窗</title>`;
+   if(isRate){
+    if(adjacent&&last.rate!=null)svg+=`<path d="M${pos(last)} ${y(last.rate)} L${pos(d)} ${y(d.rate)}" stroke="#147c75" stroke-width="2"/>`;
+    svg+=`<circle cx="${pos(d)}" cy="${y(d.rate)}" r="4.5" stroke="white" fill="#147c75">${title}</circle>`;
+   }else svg+=`<rect x="${pos(d)-cap/2}" y="${y(d[metric])}" width="${cap}" height="${Math.max(1,y(0)-y(d[metric]))}" rx="2" fill="${metric==='points'?palette[1]:palette[0]}">${title}</rect>`;
+  }
+  return svg;
+ },min);
+ const points=rows.filter(r=>baseEligible(r,mode)&&r.fixed_work>0);
+ if(!points.length){$('scatter').innerHTML='<div class="empty">当前筛选没有可对照窗口</div>';return}
+ const high=Math.max(1,...points.map(weighted))*1.04;
+ graph('scatter','横轴为加权 Token，纵轴为桌面扣点',Math.max(4,Math.ceil(Math.max(...points.map(r=>r.desktop_pp))/4)*4),v=>pct(v,1),(x,y,w)=>{
+  const ticks=w<340?[0,1]:w<530?[0,.5,1]:[0,.25,.5,.75,1];
+  return ticks.map(f=>axisText(x(f),215,tokens(f*high),f===1?'end':'middle')).join('')+
+   points.map(r=>{
+    const label=esc(when(r.starts_at)+' · '+tokens(weighted(r))+' Token · '+pct(r.desktop_pp,3)+' · '+buckets[r.bucket]);
+    const shape=r.bucket==='explore'?'<circle r="6"/>':`<rect x="-5" y="-5" width="10" height="10" transform="rotate(${r.bucket==='review'?45:0})"/>`;
+    return `<g data-id="${r.snapshot_id}" role="button" tabindex="0" aria-label="${label}" transform="translate(${x(weighted(r)/high)},${y(r.desktop_pp)})" fill="${palette[r.long_events?1:0]}"><title>${label}</title>${shape}</g>`;
+   }).join('');
+ });
+}
 function daily(){
  $('daily').hidden=period!==300;
  if(period!==300){modelsPanel();return}
  const mode=$('dailyQuality').value;
  const rows=items.map(x=>x.row);
- const days=dailyTotals(rows,mode);
+ const days=withBaseline(dailyTotals(rows,mode),dailyTotals(data.windows.filter(x=>x.row.window_minutes===300).map(x=>x.row),mode));
+ trendCharts(days,rows,mode);
  const other=rows.filter(r=>r.events>0&&!(r.model_mix==='pure'&&r.primary_model==='gpt-6.3-astra')).length;
  const sum=k=>days.reduce((n,d)=>n+d[k],0);
  const peak=Math.max(1,...days.map(d=>d.rate));
  $('dailySummary').textContent='当前范围（纯 6.3 Astra）· 纳入 '+sum('used')+' / '+items.length+' 窗 · 每 1% 整体获得 '+tokens(sum('points')>0?sum('work')/sum('points'):null)+' Token'+(other?' · 另有 '+other+' 个其他或混合模型窗见下表':'');
- $('dailyRows').innerHTML=days.map(d=>`<tr><td>${d.date}</td><td>${tokens(d.used?d.work:null)}</td><td>${pct(d.used?d.points:null,4)}</td><td>${tokens(d.rate)}${d.rate==null?'':meter(100*d.rate/peak,palette[0])}</td><td>${d.used} / ${d.count}${d.review?' · 待复核 '+d.review:''}</td></tr>`).join('')||'<tr><td colspan="5">暂无 5 小时窗口</td></tr>';
+ $('dailyRows').innerHTML=days.map(d=>`<tr><td>${d.date}</td><td>${tokens(d.used?d.work:null)}</td><td>${pct(d.used?d.points:null,4)}</td><td>${tokens(d.rate)}${d.rate==null?'':meter(100*d.rate/peak,palette[0])}</td><td>${tokens(d.baseline)}</td><td>${d.delta>0?'+':''}${pct(d.delta,2)}</td><td>${d.n} / ${d.windows}</td><td>${d.used} / ${d.count}${d.review?' · 待复核 '+d.review:''}</td></tr>`).join('')||'<tr><td colspan="8">暂无 5 小时窗口</td></tr>';
  modelsPanel();
 }
 $('dailyQuality').onchange=daily;
+$('metric').onchange=daily;
 let weight='fixed_work';
 function compare(){
  $('compare').hidden=period!==300;
@@ -280,6 +381,7 @@ function render(){
  const all=data.windows.filter(x=>x.row.window_minutes===period);
  const n=Number($('range').value);
  items=all.slice(-n);
+ sourceSummary();
  daily();
  compare();
  if(!items.some(x=>x.row.snapshot_id===selected)){
@@ -387,6 +489,11 @@ function choose(id){
  <div class="sub">${esc(r.price_version||'无可用定价')} · 边界附近 ${num(r.edge_events)} 条</div></div>
  <div class="block"><div class="row"><h3>数据质量</h3>${chip(r)}</div>
  ${pair('本窗记账完整 / 官方近似',flag(r.accounting_complete)+' / '+flag(r.approximate))}
+ ${r.shift_ms?pair('归并起点变动',num(r.shift_ms)+' 毫秒'):''}
+ ${pair('活动段',r.active_start==null?'—':time(r.active_start)+' – '+time(r.active_end))}
+ ${pair('活动段网页覆盖',r.active_web_coverage==null?'—':pct(100*r.active_web_coverage,2))}
+ ${pair('需复核中断 / 段外停机',r.critical_breaks+' / '+r.outside_breaks)}
+ ${r.context_notes?pair('背景信息',r.context_notes):''}
  ${r.collection_gaps?pair('采集缺口',r.collection_gaps):''}
  ${r.metadata_notes?pair('元字段限制',r.metadata_notes):''}
  <div class="textnote">${esc(r.reasons||r.primary_reason)}</div></div>`;
@@ -400,11 +507,14 @@ $('weights').onclick=e=>{
  compare();
 };
 $('range').onchange=render;$('dim').onchange=render;$('quality').onchange=table;
-for(const id of ['plot','rows'])$(id).onclick=e=>{
+for(const id of ['plot','rows','scatter'])$(id).onclick=e=>{
  const el=e.target.closest('[data-id]');
  if(!el)return;
  choose(+el.dataset.id);
- if(id==='rows')$('details').scrollIntoView({block:'start'});
+ if(id!=='plot')$('details').scrollIntoView({block:'start'});
+};
+$('scatter').onkeydown=e=>{
+ if(e.key==='Enter'||e.key===' '){e.preventDefault();$('scatter').onclick(e)}
 };
 let timer;
 window.addEventListener('resize',()=>{clearTimeout(timer);timer=setTimeout(render,120)});

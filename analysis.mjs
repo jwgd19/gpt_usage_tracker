@@ -1,9 +1,9 @@
 import {DatabaseSync} from 'node:sqlite';
-import {readTransaction,createWebClassifier,SCHEMA_VERSION} from './store.mjs';
+import {readTransaction,createWebClassifier,SCHEMA_VERSION,HEARTBEAT_TIMEOUT_MS} from './store.mjs';
 import {officialWindows} from './official.mjs';
 import {dimensions} from './extension/history-schema.mjs';
 
-export const RULES='3B.1.1';
+export const RULES='3B.1.2';
 const minute=60000;
 const sum=(rows,fn)=>rows.reduce((v,r)=>v+fn(r),0);
 const total=(rows,fn)=>rows.length&&rows.every(r=>Number.isFinite(fn(r)))?sum(rows,fn):null;
@@ -84,26 +84,62 @@ function checkModel(r,models,work){
  return null;
 }
 
+// Fold only isolated pairs with independent revisions. Preserve genuine
+// overlaps, ambiguous chains and early resets for manual review.
+export function reconcile(rows,coexist){
+ const out=[];
+ for(const minutes of [300,10080]){
+  const list=rows.filter(x=>x.window_minutes===minutes).sort((a,b)=>a.starts_at-b.starts_at);
+  const close=(a,b)=>a&&b&&b.starts_at-a.starts_at<=60000;
+  let end=0;
+  for(let i=0;i<list.length;i++){
+   const a=list[i],b=list[i+1];
+   let r={...a,shift_ms:0,prior_start:null,prior_snapshot:null};
+   if(close(a,b)&&!close(list[i-1],a)&&!close(b,list[i+2])){
+    const tol=1000*Math.min(60,a.boundary_tolerance_seconds??0,b.boundary_tolerance_seconds??0);
+    const full=x=>Math.abs(x.ends_at-x.starts_at-minutes*minute)<=tol;
+    if(tol>0&&b.starts_at-a.starts_at<=tol&&Math.abs(a.ends_at-b.ends_at)<=tol&&full(a)&&full(b)&&
+       a.data_as_of!==b.data_as_of&&!coexist(minutes,a.starts_at,b.starts_at)){
+     const [latest,old]=a.data_as_of>b.data_as_of?[a,b]:[b,a];
+     r={...latest,shift_ms:latest.starts_at-old.starts_at,prior_start:old.starts_at,prior_snapshot:old.snapshot_id};
+     i++;
+    }
+   }
+   r.overlap_review=Number(end>r.starts_at||list[i+1]?.starts_at<r.ends_at);
+   end=Math.max(end,r.ends_at);
+   out.push(r);
+  }
+ }
+ return out.sort((a,b)=>a.starts_at-b.starts_at||a.window_minutes-b.window_minutes);
+}
+
 function grade(r){
  const review=[],display=[],colGaps=[],metaNotes=[];
+ const notes=[];
+ if(r.shift_ms)notes.push('起止漂移已归并');
+ if(r.approximate===1)notes.push('官方近似值');
  if(r.overlap_review)review.push('窗口重叠');
  if(r.reset_review)review.push('重置时间不符');
  if(r.model_conflict)review.push(r.model_conflict);
  if(r.surface_gap_bp!=null&&Math.abs(r.surface_gap_bp)>0.01)review.push('来源合计偏差');
  if(r.surface_state==='invalid')review.push('来源格式异常');
- if(r.breaks)review.push('采集或日志中断');
+ if(r.critical_breaks)review.push('采集或日志中断');
+ if(r.outside_breaks)colGaps.push('活动段外有中断');
  if(r.used_basis_points==null)display.push('官方用量缺失');
  if(!r.closed)display.push('未到窗口截止');
  if(r.accounting_complete!==1)display.push('记账未确认');
  if(r.desktop_pp==null)display.push('桌面分项缺失');
  if(!r.events)display.push('无本机增量');
  else if(!(r.weighted_tokens>0))display.push('缺少可比工作量');
- if(r.coverage_complete!==1||r.coverage_start==null||r.coverage_start>r.starts_at)metaNotes.push('官方覆盖有限');
+ if(r.coverage_complete!==1)notes.push('整批历史覆盖未确认');
+ if(r.coverage_complete==null||r.coverage_start==null||r.coverage_start>r.starts_at)metaNotes.push('窗口覆盖未确认');
  if(r.rpc_count===0)colGaps.push('无同窗 RPC');
  else if(r.reset_review==null||r.rpc_max_gap_min>35)colGaps.push('RPC 覆盖不足');
- if(r.web_coverage!==1)colGaps.push('网页覆盖不足');
- if(r.web_status==='web_active')colGaps.push('观察到网页活动');
- if(r.web_status==='unknown'&&r.web_coverage===1)colGaps.push('网页状态不确定');
+ if(r.web_coverage!==1)notes.push('整窗网页覆盖不足');
+ if(r.events&&r.active_web_coverage!==1)colGaps.push('活动段网页覆盖不足');
+ if(r.web_status==='web_active')notes.push('整窗观察到网页活动');
+ if(r.active_web_status==='web_active')colGaps.push('活动段观察到网页活动');
+ if(r.active_web_status==='unknown'&&r.active_web_coverage===1)colGaps.push('活动段网页状态不确定');
  if(r.unknown_pp>0)colGaps.push('含未归因消耗');
  if(r.model_mix==='mixed')metaNotes.push('多模型混合');
  if(r.initial)metaNotes.push('含初始累计');
@@ -118,7 +154,7 @@ function grade(r){
  const reasons=[...review,...display,...explore];
  return {bucket:review.length?'review':display.length?'display':explore.length?'explore':'candidate',
   primary_reason:reasons[0]??'通过初筛',reasons:reasons.join(' · '),
-  collection_gaps:colGaps.join(' · '),metadata_notes:metaNotes.join(' · ')};
+  collection_gaps:colGaps.join(' · '),metadata_notes:metaNotes.join(' · '),context_notes:notes.join(' · ')};
 }
 
 function prepare(db){
@@ -127,7 +163,7 @@ function prepare(db){
  const rpc=db.prepare("SELECT at,used,reset FROM samples WHERE source='rpc' AND minutes=? AND at>=? AND at<? ORDER BY at");
  const groups=db.prepare('SELECT dimension,key,basis_points FROM official_window_breakdowns WHERE snapshot_id=? ORDER BY dimension,basis_points DESC,key');
  const revisions=db.prepare('SELECT count(*) n FROM official_window_snapshots WHERE window_minutes=? AND starts_at=?');
- const gaps=db.prepare("SELECT at FROM health WHERE at>=? AND at<? AND (kind IN ('clock_gap','stop','previous_exit_unclean','scan_failed','counter_reset','invalid_delta') OR kind LIKE 'scan_errors_%')");
+ const gaps=db.prepare("SELECT at,kind FROM health WHERE at>=? AND at<? AND (kind IN ('clock_gap','stop','previous_exit_unclean','scan_failed','counter_reset','invalid_delta') OR kind LIKE 'scan_errors_%')");
  const web=createWebClassifier(db.prepare('SELECT at,client_at,kind,generating,run_id FROM web_events ORDER BY at').iterate(),
   db.prepare("SELECT at,kind FROM health WHERE kind IN ('clock_gap','stop','previous_exit_unclean')").iterate());
  return function analyze(window){
@@ -136,7 +172,7 @@ function prepare(db){
   const b=Math.max(a,Math.min(end,cutoff));
   r.analyzed_until=b;
   r.closed=end<=cutoff;
-  r.revisions=revisions.get(m,a).n;
+  r.revisions=revisions.get(m,a).n+(r.prior_start==null?0:revisions.get(m,r.prior_start).n);
   const breakdown={};
   const all=groups.all(r.snapshot_id);
   for(const dim of dimensions){
@@ -167,12 +203,24 @@ function prepare(db){
   let last=a,maxGap=0;
   for(const point of samples){maxGap=Math.max(maxGap,point.at-last);last=point.at}
   r.rpc_max_gap_min=samples.length?Math.max(maxGap,b-last)/minute:null;
-  const interruptions=gaps.all(a,b).map(x=>x.at);
+  const faults=gaps.all(a,b);
+  const interruptions=faults.map(x=>x.at);
   r.breaks=interruptions.length;
+  // Guard the observed token span on both sides. Unknown downtime outside
+  // this span still blocks candidate status. Log corruption always wins.
+  const guard=Math.max(HEARTBEAT_TIMEOUT_MS,tolerance);
+  const lo=local.length?Math.max(a,local[0].at-guard):null;
+  const hi=local.length?Math.min(b,local.at(-1).at+guard+1):null;
+  r.active_start=lo;r.active_end=hi;
+  r.outside_breaks=faults.filter(x=>lo!=null&&(x.at<lo||x.at>=hi)&&
+    ['clock_gap','stop','previous_exit_unclean'].includes(x.kind)).length;
+  r.critical_breaks=r.breaks-r.outside_breaks;
   // Existing classifier uses (start,end]; translate integer timestamps to [a,b).
   r.web_status=b>a?web.classify(a-1,b-1):'unknown';
   const spans=web.coverage(a,b);
   r.web_coverage=ratio(sum(spans,([lo,hi])=>hi-lo),b-a);
+  r.active_web_coverage=lo==null?null:ratio(sum(spans,([s,e])=>Math.max(0,Math.min(hi,e)-Math.max(lo,s))),hi-lo);
+  r.active_web_status=lo==null?null:web.classify(lo-1,hi-1);
   Object.assign(r,grade(r));
 
   // Fixed-width bins preserve the unobserved tail of an open window.
@@ -194,7 +242,10 @@ export function analyzeDatabase(file){
   db.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=3000');
   return readTransaction(db,()=>{
    if(db.prepare('PRAGMA user_version').get().user_version!==SCHEMA_VERSION)throw Error('需要已升级的 v3 数据库。请先检查采集器版本。');
-   const windows=officialWindows(db).all();
+   const together=db.prepare(`SELECT 1 FROM official_window_snapshots a JOIN official_window_snapshots b
+    ON a.window_minutes=b.window_minutes AND a.observed_at=b.observed_at AND a.data_as_of=b.data_as_of
+    WHERE a.window_minutes=? AND a.starts_at=? AND b.starts_at=? LIMIT 1`);
+   const windows=reconcile(officialWindows(db).all(),(...args)=>together.get(...args));
    const analyze=prepare(db);
    const latest=db.prepare("SELECT at,used,reset FROM samples WHERE source='rpc' AND minutes=? ORDER BY at DESC LIMIT 1");
    return {rules:RULES,generated:Date.now(),zone:Intl.DateTimeFormat().resolvedOptions().timeZone,

@@ -1137,7 +1137,7 @@ test('future model slugs accepted, stale same-cutoff replay does not revert late
  }
 });
 
-import {analyzeDatabase} from './analysis.mjs';
+import {analyzeDatabase,reconcile} from './analysis.mjs';
 import {generateReport,reportCsv} from './report.mjs';
 
 function reportFixture(name){
@@ -1268,6 +1268,23 @@ test('offline dashboard switches windows, dimensions, filters and workload assum
   const context={window:{addEventListener(){}},document:{getElementById:id=>elements[id]}};
   vm.runInNewContext(html.split('<script>')[1].split('</script>')[0],context);
   assert.match(elements.selection.innerHTML,/1.9472%/);
+  assert.match(elements.sources.innerHTML,/桌面应用/);
+  assert.match(elements.scatter.innerHTML,/role="button"/);
+  for(const metric of ['work','points','rate']){
+   elements.metric.value=metric;elements.metric.onchange();
+   assert.match(elements.trend.innerHTML,metric==='rate'?/<circle/:/<rect/);
+   assert.doesNotMatch(elements.trend.innerHTML,/NaN|Infinity/);
+  }
+  elements.dailyQuality.value='candidate';elements.dailyQuality.onchange();
+  assert.match(elements.scatter.innerHTML,/没有可对照/);
+  elements.dailyQuality.value='';elements.dailyQuality.onchange();
+  const history=[1,2,4,8,9].map(day=>({day,work:100,points:day,rate:100/day,used:1}));
+  const [early,ok,late]=context.withBaseline(history.slice(2),history);
+  assert.equal(early.baseline,null);
+  assert.equal(ok.baseline,300/7);
+  assert.equal(ok.windows,3);assert.equal(ok.n,3);
+  assert.equal(late.baseline,300/14);
+  assert.equal(late.delta,(late.rate/late.baseline-1)*100);
   assert.match(elements.work.innerHTML,/gpt-6.3-astra/);
   assert.match(elements.work.innerHTML,/加权 Token/);
   const row={starts_at:new Date(2026,11,19,23).getTime(),closed:true,accounting_complete:1,
@@ -1335,7 +1352,7 @@ test('3B-1 per-model uniform weighted tokens, pure-desktop split, and no cross-s
   addUsage(w3.periods[0].starts_at+2000,1000,0,'gpt-6.2-astra'); // 1050
 
   const report=analyzeDatabase(file);
-  assert.equal(report.rules,'3B.1.1');
+  assert.equal(report.rules,'3B.1.2');
   const [x1,x2,x3]=report.windows;
   // W1: pure gpt-6.2-sol
   assert.equal(x1.row.model_mix,'pure');
@@ -1457,6 +1474,62 @@ test('model cap excludes conflicts even in review mode and tolerates small round
   p.breakdowns.model={state:'missing',rows:[]};
   recordHistory(d,h);
   assert.match(analyzeDatabase(file).windows[0].row.model_conflict,/不可核验/);
+ }finally{d.close()}
+});
+
+test('drift uses both tolerances, never folds ambiguous pairs or shortened reset windows',()=>{
+ const w=(start,cut)=>({window_minutes:300,starts_at:start,ends_at:start+18000000,
+  boundary_tolerance_seconds:60,data_as_of:cut,snapshot_id:cut});
+ const a=w(1000,1),b=w(1056,2);
+ const run=rows=>reconcile(rows,()=>false);
+ const [r]=run([b,a]);
+ assert.equal(r.shift_ms,56);assert.equal(r.snapshot_id,2);assert.equal(r.prior_snapshot,1);
+ assert.equal(r.overlap_review,0);
+ for(const other of [{...b,data_as_of:1},{...b,ends_at:b.ends_at-70000},
+  {...b,boundary_tolerance_seconds:null},w(61001,2)]){
+  assert.deepEqual(run([a,other]).map(x=>x.overlap_review),[1,1]);
+ }
+ assert.equal(reconcile([a,b],()=>true).length,2);
+ assert.equal(run([a,b,w(1070,3)]).length,3);
+});
+
+test('latest shifted revision reassigns events once without deleting earlier snapshots',()=>{
+ const {d,file,addUsage}=reportFixture('shift');
+ try{
+  const h=exampleHistory(),p=h.periods[0],start=p.starts_at;
+  recordHistory(d,h);
+  addUsage(start+10);addUsage(start+100);
+  p.starts_at+=56;p.ends_at+=56;h.observed_at+=1000;h.data_as_of+=1000;
+  recordHistory(d,h);
+  const result=analyzeDatabase(file);
+  assert.equal(result.windows.length,1);
+  const r=result.windows[0].row;
+  assert.equal(r.events,1);assert.equal(r.revisions,2);assert.equal(r.shift_ms,56);
+  assert.match(reportCsv(result,300),/shift_ms,prior_start,prior_snapshot/);
+  assert.equal(d.prepare('SELECT count(*) n FROM official_window_snapshots').get().n,2);
+ }finally{d.close()}
+});
+
+test('batch flag and outside web gaps are contextual, activity and collection loss stay explicit',()=>{
+ const {d,file,addUsage}=reportFixture('activity');
+ try{
+  const h=exampleHistory(),start=h.periods[0].starts_at,t=start+3600000;
+  recordHistory(d,h);addUsage(t);
+  d.exec('UPDATE usage SET cache_write=0');
+  for(let i=0;i<10;i++)sample(d,'rpc',{at:start+i*1800000,plan:'plus',windows:[[300,1,hTime/1000]]});
+  for(let i=-3;i<=3;i++)recordWebEvent(d,{kind:'heartbeat',event_id:'active_beat_'+(i+3),generating:false},t+i*60000);
+  const read=()=>analyzeDatabase(file).windows[0].row;
+  const r=read();
+  assert.ok(r.web_coverage<0.1);assert.equal(r.active_web_coverage,1);
+  assert.equal(r.bucket,'candidate',r.reasons);assert.match(r.context_notes,/整批/);
+  const gap=d.prepare('INSERT INTO health VALUES(?,?)');
+  gap.run(start+1000,'stop');
+  assert.equal(read().bucket,'explore');assert.equal(read().outside_breaks,1);
+  gap.run(t,'clock_gap');assert.equal(read().bucket,'review');
+  d.exec('DELETE FROM health');gap.run(start+1000,'invalid_delta');
+  assert.equal(read().critical_breaks,1);assert.equal(read().bucket,'review');
+  d.exec('DELETE FROM health');d.exec('DELETE FROM web_events');
+  assert.equal(read().bucket,'explore');
  }finally{d.close()}
 });
 

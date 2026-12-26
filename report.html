@@ -152,7 +152,8 @@ footer{margin:18px 0}
 <p>每根柱代表一个独立额度窗口，按起点排列，间距不代表时长。柱高为占该窗口限额的百分点。不同维度分别描述同一用量，不能相加；未分解差额和官方 Unknown 分开显示。5 小时与周额度分别核算。</p>
 <p>本机记录按 UTC 起点计入、终点排除，未结束的窗口最多对齐到官方数据截至时间。窗口按长度和起点选取最新修订。采集器快照为账户剩余量的最近观测，不保证实时。网页覆盖为有效心跳覆盖时长占比，不能排除手机、后台任务或漏检。</p>
 <p>固定工作量仅对 GPT-6.3 Astra 计算，每百万未缓存输入、缓存输入、输出按 8、0.4、40 加权。API 等效成本保留现有长上下文规则。输出已含推理。桌面项为代理指标，不能证明全由本机产生。零与缺失分开，未取得的值以 — 表示。</p>
-<p>相邻孤立窗口若周期相同、起止均在双方容差内（最多 60 秒）、时长正常、截止不同且未同批出现，按最新截止归并。其他重叠仍需复核。活动段取本机首末增量之间，向两侧扩展至少 150 秒并裁到窗口内。段外停机仍限制候选，日志错误或段内中断需复核。整批历史不完整单独标注，本窗仍需覆盖起点、完整记账、活动段网页覆盖及整窗 RPC 等证据。候选仍需人工复核。</p>
+<p>相邻孤立窗口若周期相同、起止均在双方容差内（最多 60 秒）、时长正常、截止不同且未同批出现，按最新截止归并。其他重叠仍需复核。活动段取本机首末增量之间，向两侧扩展至少 150 秒并裁到窗口内。日志错误或段内中断需复核。整批历史不完整单独标注，本窗仍需覆盖起点、完整记账和活动段网页覆盖。边界附近有增量仍限制候选。</p>
+<p>活动段内至少有一次 RPC，首条增量前和末条增量后须分别有同窗快照。活动段最大间隔包含两端，前后快照之间另查实际采样间隔，两者均不得超过 35 分钟。前后快照间的重置时间须已知且一致，用量不能回落，采集不能中断。其余段外停机和整窗长间隔仅供诊断。通过 RPC 检查仍需通过其他筛选，候选需人工复核。</p>
 </details>
 <footer><span id="version"></span><span>本地私有报告 · 含活动时间，请勿直接公开</span></footer>
 </main>
@@ -436,6 +437,7 @@ function trace(x){
  const markers={web_active:'#147c75',web_idle:'#cbe4de',unknown:'#a4afb8'};
  let svg=text(0,25,'账户已用')+text(0,91,'Token')+text(0,141,'网页活动');
  for(const [y,h] of [[5,54],[69,51],[131,14]])svg+=rect(left,y,w,h,'#f0f4f6');
+ if(r.active_start!=null)svg+=rect(px(r.active_start),5,px(r.active_end)-px(r.active_start),54,'#d5ebe7','本机活动段（含保护时间）');
  if(!x.rpc.length)svg+=text(left+8,36,'无 RPC 采样');
  if(!r.events)svg+=text(left+8,99,'无本机增量');
  const y=v=>59-Math.min(100,Math.max(0,v))*0.54;
@@ -455,6 +457,9 @@ function trace(x){
  svg+=text(left,166,time(a))+text(width-10,166,time(end),'end');
  return `<svg id="trace" width="100%" height="173" role="img" aria-label="账户 RPC 已用百分比、本机输入加输出及网页活动时间线">${svg}</svg>`;
 }
+function rpcSummary(count,gap){
+ return count==null?'—':num(count)+' 次 / '+(gap==null?'—':num(gap,2)+' 分钟');
+}
 function choose(id){
  selected=id;
  const x=items.find(o=>o.row.snapshot_id===id);
@@ -468,7 +473,13 @@ function choose(id){
  <div class="metrics"><div><small>官方总用量</small><strong>${pct(r.used_percent,3)}</strong></div><div><small>桌面端扣点</small><strong>${pp(r.desktop_pp,3)}</strong></div><div><small>网页心跳覆盖</small><strong>${r.web_coverage==null?'—':pct(r.web_coverage*100,1)}</strong></div></div>
  ${trace(x)}
  <div class="legend"><span><i class="swatch" style="background:#147c75"></i>观察到活动</span><span><i class="swatch" style="background:#cbe4de"></i>未见生成</span><span><i class="swatch" style="background:#a4afb8"></i>未知</span><span>橙色虚线 · 中断</span></div>
- <div class="sub">账户刻度 0–100% · ${r.rpc_count} 次 RPC · 每格 ${num((r.ends_at-r.starts_at)/3600000,2)} 分钟 · 本机峰值 ${num(Math.max(...x.bins.map(b=>b[0]||0))||null)} Token</div>
+ <div class="sub">账户刻度 0–100% · 浅绿底为活动段 · 每格 ${num((r.ends_at-r.starts_at)/3600000,2)} 分钟 · 本机峰值 ${num(Math.max(...x.bins.map(b=>b[0]||0))||null)} Token</div>
+ <div class="block"><div class="row"><h3>RPC 采样覆盖</h3><small>${r.active_rpc_ok==null?'无本机活动':r.active_rpc_ok?'活动段通过':'活动段未通过'}</small></div>
+ ${pair('整窗采样 / 最大间隔',rpcSummary(r.rpc_count,r.rpc_max_gap_min))}
+ ${pair('活动段采样 / 最大间隔',rpcSummary(r.active_rpc_count,r.active_rpc_max_gap_min))}
+ ${pair('首条增量前 / 末条增量后',time(r.rpc_before_activity)+' / '+time(r.rpc_after_activity))}
+ ${pair('前后快照间最大采样间隔',r.rpc_bracket_max_gap_min==null?'—':num(r.rpc_bracket_max_gap_min,2)+' 分钟')}
+ ${r.active_rpc_reason?'<p class="textnote">'+esc(r.active_rpc_reason)+'</p>':''}</div>
  <div class="block"><div class="row"><h3>${esc($('dim').selectedOptions[0].text)}明细</h3><small>${states[r[dim()+'_state']]}</small></div>
  ${detail||'<p class="sub">该维度没有可用明细</p>'}
  ${gap!=null&&Math.abs(gap)>0.01?pair('总量减分项合计',pp(gap/100,4)):''}</div>`;

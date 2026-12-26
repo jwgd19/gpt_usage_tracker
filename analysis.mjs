@@ -3,8 +3,9 @@ import {readTransaction,createWebClassifier,SCHEMA_VERSION,HEARTBEAT_TIMEOUT_MS}
 import {officialWindows} from './official.mjs';
 import {dimensions} from './extension/history-schema.mjs';
 
-export const RULES='3B.1.2';
+export const RULES='3B.1.3';
 const minute=60000;
+const maxRpcGap=35*minute;
 const sum=(rows,fn)=>rows.reduce((v,r)=>v+fn(r),0);
 const total=(rows,fn)=>rows.length&&rows.every(r=>Number.isFinite(fn(r)))?sum(rows,fn):null;
 const unique=(rows,k)=>[...new Set(rows.map(r=>r[k]??'未知'))].sort().join(' / ');
@@ -113,6 +114,52 @@ export function reconcile(rows,coexist){
  return out.sort((a,b)=>a.starts_at-b.starts_at||a.window_minutes-b.window_minutes);
 }
 
+// Measure the guarded span independently from the actual samples enclosing
+// the token events. Clipping a long gap must not turn it into good coverage.
+function activityRpc(r,local,samples,interruptions){
+ const {active_start:lo,active_end:hi}=r;
+ const result={active_rpc_count:null,active_rpc_max_gap_min:null,
+  rpc_before_activity:null,rpc_after_activity:null,rpc_bracket_max_gap_min:null,
+  active_rpc_ok:null,active_rpc_reason:null};
+ if(!local.length)return result;
+ const first=local[0].at,last=local.at(-1).at;
+ const before=samples.findLastIndex(p=>p.at<first);
+ const after=samples.findIndex(p=>p.at>last);
+ const active=samples.filter(p=>p.at>=lo&&p.at<hi);
+ const start=samples[before]?.at??null,stop=samples[after]?.at??null;
+ result.rpc_before_activity=start;
+ result.rpc_after_activity=stop;
+ result.active_rpc_count=active.length;
+ if(active.length){
+  let prev=lo,max=0;
+  for(const p of active){max=Math.max(max,p.at-prev);prev=p.at}
+  result.active_rpc_max_gap_min=Math.max(max,hi-prev)/minute;
+ }
+ const reasons=[];
+ if(!samples.length)reasons.push('无同窗 RPC');
+ else{
+  if(start==null)reasons.push('首条增量前无同窗 RPC');
+  if(stop==null)reasons.push('末条增量后无同窗 RPC');
+  if(!active.length)reasons.push('活动段内无 RPC');
+  if(result.active_rpc_max_gap_min>maxRpcGap/minute)reasons.push('活动段 RPC 间隔过长');
+ }
+ if(start!=null&&stop!=null){
+  const chain=samples.slice(before,after+1);
+  let max=0;
+  for(let i=1;i<chain.length;i++)max=Math.max(max,chain[i].at-chain[i-1].at);
+  result.rpc_bracket_max_gap_min=max/minute;
+  if(max>maxRpcGap&&!(result.active_rpc_max_gap_min>maxRpcGap/minute))reasons.push('前后快照间采样间隔过长');
+  if(interruptions.some(t=>t>=start&&t<=stop))reasons.push('前后快照间有中断');
+  const resets=chain.map(p=>p.reset);
+  if(r.reset_review!==0||resets.some(v=>!Number.isFinite(v))||Math.max(...resets)-Math.min(...resets)>5)
+   reasons.push('无法确认同一重置窗口');
+  if(chain.some((p,i)=>i>0&&p.used<chain[i-1].used))reasons.push('活动期间账户用量回落');
+ }
+ result.active_rpc_ok=reasons.length===0;
+ result.active_rpc_reason=reasons.join(' · ')||null;
+ return result;
+}
+
 function grade(r){
  const review=[],display=[],colGaps=[],metaNotes=[];
  const notes=[];
@@ -124,7 +171,7 @@ function grade(r){
  if(r.surface_gap_bp!=null&&Math.abs(r.surface_gap_bp)>0.01)review.push('来源合计偏差');
  if(r.surface_state==='invalid')review.push('来源格式异常');
  if(r.critical_breaks)review.push('采集或日志中断');
- if(r.outside_breaks)colGaps.push('活动段外有中断');
+ if(r.outside_breaks)notes.push('活动段外有中断');
  if(r.used_basis_points==null)display.push('官方用量缺失');
  if(!r.closed)display.push('未到窗口截止');
  if(r.accounting_complete!==1)display.push('记账未确认');
@@ -133,8 +180,8 @@ function grade(r){
  else if(!(r.weighted_tokens>0))display.push('缺少可比工作量');
  if(r.coverage_complete!==1)notes.push('整批历史覆盖未确认');
  if(r.coverage_complete==null||r.coverage_start==null||r.coverage_start>r.starts_at)metaNotes.push('窗口覆盖未确认');
- if(r.rpc_count===0)colGaps.push('无同窗 RPC');
- else if(r.reset_review==null||r.rpc_max_gap_min>35)colGaps.push('RPC 覆盖不足');
+ if(r.rpc_max_gap_min>maxRpcGap/minute)notes.push('整窗 RPC 间隔超过 35 分钟');
+ if(r.active_rpc_reason)colGaps.push(r.active_rpc_reason);
  if(r.web_coverage!==1)notes.push('整窗网页覆盖不足');
  if(r.events&&r.active_web_coverage!==1)colGaps.push('活动段网页覆盖不足');
  if(r.web_status==='web_active')notes.push('整窗观察到网页活动');
@@ -206,8 +253,8 @@ function prepare(db){
   const faults=gaps.all(a,b);
   const interruptions=faults.map(x=>x.at);
   r.breaks=interruptions.length;
-  // Guard the observed token span on both sides. Unknown downtime outside
-  // this span still blocks candidate status. Log corruption always wins.
+  // Outside downtime is contextual unless it breaks the RPC bracket.
+  // Log integrity faults anywhere in the window still require review.
   const guard=Math.max(HEARTBEAT_TIMEOUT_MS,tolerance);
   const lo=local.length?Math.max(a,local[0].at-guard):null;
   const hi=local.length?Math.min(b,local.at(-1).at+guard+1):null;
@@ -215,6 +262,7 @@ function prepare(db){
   r.outside_breaks=faults.filter(x=>lo!=null&&(x.at<lo||x.at>=hi)&&
     ['clock_gap','stop','previous_exit_unclean'].includes(x.kind)).length;
   r.critical_breaks=r.breaks-r.outside_breaks;
+  Object.assign(r,activityRpc(r,local,samples,interruptions));
   // Existing classifier uses (start,end]; translate integer timestamps to [a,b).
   r.web_status=b>a?web.classify(a-1,b-1):'unknown';
   const spans=web.coverage(a,b);

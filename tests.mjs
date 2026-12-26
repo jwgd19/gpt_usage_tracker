@@ -1268,6 +1268,8 @@ test('offline dashboard switches windows, dimensions, filters and workload assum
   const context={window:{addEventListener(){}},document:{getElementById:id=>elements[id]}};
   vm.runInNewContext(html.split('<script>')[1].split('</script>')[0],context);
   assert.match(elements.selection.innerHTML,/1.9472%/);
+  assert.match(elements.inspect.innerHTML,/RPC 采样覆盖/);
+  assert.match(elements.inspect.innerHTML,/无同窗 RPC/);
   assert.match(elements.sources.innerHTML,/桌面应用/);
   assert.match(elements.scatter.innerHTML,/role="button"/);
   for(const metric of ['work','points','rate']){
@@ -1352,7 +1354,7 @@ test('3B-1 per-model uniform weighted tokens, pure-desktop split, and no cross-s
   addUsage(w3.periods[0].starts_at+2000,1000,0,'gpt-6.2-astra'); // 1050
 
   const report=analyzeDatabase(file);
-  assert.equal(report.rules,'3B.1.2');
+  assert.equal(report.rules,'3B.1.3');
   const [x1,x2,x3]=report.windows;
   // W1: pure gpt-6.2-sol
   assert.equal(x1.row.model_mix,'pure');
@@ -1524,12 +1526,81 @@ test('batch flag and outside web gaps are contextual, activity and collection lo
   assert.equal(r.bucket,'candidate',r.reasons);assert.match(r.context_notes,/整批/);
   const gap=d.prepare('INSERT INTO health VALUES(?,?)');
   gap.run(start+1000,'stop');
-  assert.equal(read().bucket,'explore');assert.equal(read().outside_breaks,1);
+  assert.equal(read().bucket,'candidate');assert.equal(read().outside_breaks,1);
+  assert.match(read().context_notes,/活动段外有中断/);
   gap.run(t,'clock_gap');assert.equal(read().bucket,'review');
   d.exec('DELETE FROM health');gap.run(start+1000,'invalid_delta');
   assert.equal(read().critical_breaks,1);assert.equal(read().bucket,'review');
   d.exec('DELETE FROM health');d.exec('DELETE FROM web_events');
   assert.equal(read().bucket,'explore');
+ }finally{d.close()}
+});
+
+test('RPC coverage uses the active span and actual bracketing samples, preserving outside diagnostics',()=>{
+ const {d,file,addUsage}=reportFixture('rpc-active');
+ try{
+  const h=exampleHistory(),start=h.periods[0].starts_at,min=60000,t=start+100*min;
+  recordHistory(d,h);
+  const read=()=>analyzeDatabase(file).windows[0].row;
+  assert.equal(read().active_rpc_count,null);
+  assert.equal(read().active_rpc_ok,null);
+  addUsage(t);addUsage(t+10*min);d.exec('UPDATE usage SET cache_write=0');
+  for(let i=-3;i<=13;i++)recordWebEvent(d,{kind:'heartbeat',event_id:'rpc_beat_'+(i+3),generating:false},t+i*min);
+  const point=(offset,reset=hTime/1000,used=5)=>sample(d,'rpc',{at:t+offset,plan:'plus',windows:[[300,used,reset]]});
+  const gap=d.prepare('INSERT INTO health VALUES(?,?)');
+  gap.run(start+75*min,'previous_exit_unclean');gap.run(t+55*min,'stop');
+  point(4*min);
+  assert.match(read().active_rpc_reason,/前无同窗/);
+  point(-min);
+  assert.match(read().active_rpc_reason,/后无同窗/);
+  point(11*min);
+  const r=read();
+  assert.equal(r.rpc_before_activity,t-min);assert.equal(r.rpc_after_activity,t+11*min);
+  assert.equal(r.active_rpc_count,3);assert.equal(r.rpc_max_gap_min,189);
+  assert.equal(r.active_rpc_max_gap_min,7);assert.equal(r.rpc_bracket_max_gap_min,7);
+  assert.equal(r.active_rpc_ok,true);assert.equal(r.outside_breaks,2);
+  assert.equal(r.bucket,'candidate',r.reasons);
+  assert.match(reportCsv(analyzeDatabase(file),300),/active_rpc_count,active_rpc_max_gap_min,rpc_before_activity,rpc_after_activity/);
+  d.exec('DELETE FROM samples; DELETE FROM health');
+  point(-31*min);point(4*min);point(11*min);
+  assert.equal(read().rpc_bracket_max_gap_min,35);assert.equal(read().bucket,'candidate');
+  gap.run(t-20*min,'clock_gap');
+  assert.equal(read().bucket,'explore');assert.match(read().active_rpc_reason,/有中断/);
+  d.exec('DELETE FROM health; UPDATE samples SET at=at-1 WHERE at=(SELECT min(at) FROM samples)');
+  assert.equal(read().active_rpc_ok,false);assert.match(read().active_rpc_reason,/间隔过长/);
+  d.exec('DELETE FROM samples');
+  point(-min,null);point(11*min);
+  assert.equal(read().bucket,'explore');assert.match(read().active_rpc_reason,/重置/);
+  d.exec('DELETE FROM samples');point(-min,hTime/1000-120);point(11*min);
+  assert.equal(read().bucket,'review');
+  d.exec('DELETE FROM samples');point(-min);point(11*min,hTime/1000,2);
+  assert.match(read().active_rpc_reason,/回落/);
+  d.exec('DELETE FROM samples');point(-3*min);point(13*min);
+  assert.equal(read().active_rpc_count,0);assert.equal(read().active_rpc_max_gap_min,null);
+  assert.equal(read().bucket,'explore');
+ }finally{d.close()}
+});
+
+test('RPC never borrows from another window and cannot override token boundary protection',()=>{
+ const {d,file,addUsage}=reportFixture('rpc-edge');
+ try{
+  const h=exampleHistory(),start=h.periods[0].starts_at;
+  h.boundary_tolerance_seconds=60;
+  recordHistory(d,h);
+  addUsage(start+10000);d.exec('UPDATE usage SET cache_write=0');
+  for(let i=-1;i<=3;i++)recordWebEvent(d,{kind:'heartbeat',event_id:'edge_beat_'+(i+1),generating:false},start+i*60000);
+  const point=at=>sample(d,'rpc',{at,plan:'plus',windows:[[300,1,hTime/1000]]});
+  const read=()=>analyzeDatabase(file).windows[0].row;
+  point(start-1);point(start+10000);point(start+30000);point(hTime);
+  assert.equal(read().rpc_before_activity,null);
+  assert.equal(read().rpc_count,2);
+  assert.equal(read().active_rpc_ok,false);
+  point(start+1000);
+  const r=read();
+  assert.equal(r.active_rpc_ok,true);assert.equal(r.edge_events,1);
+  assert.equal(r.bucket,'explore');assert.equal(r.reasons,'边界附近有增量');
+  d.prepare('DELETE FROM samples WHERE at=?').run(start+30000);
+  assert.equal(read().rpc_after_activity,null);
  }finally{d.close()}
 });
 
